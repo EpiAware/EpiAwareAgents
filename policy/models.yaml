@@ -25,6 +25,12 @@ mid: "claude-sonnet-5"
 
 # low — the cheap tier. Triage, the single daily narrative call, and
 #       label/comment-only mention jobs.
+# Pin style note (integration-review minor 7): `high`/`mid` use the published
+# rolling ids (`claude-opus-5`, `claude-sonnet-5`) while `low` uses the dated id
+# — this is INTENTIONAL, not drift: each value is that model's canonical id in
+# the snapshot (docs/reference §7). Do NOT invent a `claude-haiku-4-5` alias to
+# "match"; a wrong id silently mis-tiers the fleet. Re-verify all three against
+# the live docs at each monthly image rebuild.
 low: "claude-haiku-4-5-20251001"
 
 # Notes (not tiers — the adapter only ever looks up high|mid|low):

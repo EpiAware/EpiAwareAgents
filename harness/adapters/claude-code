@@ -338,6 +338,21 @@ with open(tmp, "w") as fh:
     fh.write("\n")
 os.replace(tmp, result_path)
 
+# Structured decision record (integration-review blocker 3). When the job asked
+# for schema-validated output (EA_OUTPUT_SCHEMA set), persist the model's
+# validated payload VERBATIM to .ea-output.json alongside .ea-result.json.
+# jobs/10-triage/triage.py and jobs/30-mentions/mentions.py read their decisions
+# from this file; .ea-result.json carries only status/summary/usage. Without
+# this, real (non-mock) reader runs produce no decisions and the jobs silently
+# no-op — the mock fixtures hid the gap.
+if os.environ.get("EA_OUTPUT_SCHEMA") and payload is not None:
+    out_file = os.path.join(os.path.dirname(result_path), ".ea-output.json")
+    otmp = out_file + ".tmp"
+    with open(otmp, "w") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=False)
+        fh.write("\n")
+    os.replace(otmp, out_file)
+
 # communicate the chosen status back to the shell for exit mapping
 print(status)
 PY

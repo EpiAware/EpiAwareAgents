@@ -565,7 +565,24 @@ def _looks_like_mapping(text: str) -> bool:
 
 
 def parse_yaml(text: str):
-    """Parse the supported YAML subset. Returns dict/list/scalar (or {} if empty)."""
+    """Parse a YAML document. Returns dict/list/scalar (or {} if empty).
+
+    Prefers PyYAML's safe_load when available — the real policy files use folded
+    block scalars (``notes: >``) and nested sequences-of-maps that the stdlib
+    subset parser below does not accept, and poll-mentions fatally die()s if
+    load fails (integration-review blocker 2). safe_load builds only plain
+    dict/list/str/number/bool/None, so it stays deterministic and injection-safe.
+    Falls back to the subset parser so a host without PyYAML still parses simple
+    configs. install.sh ensures PyYAML on the host; this is the shared contract,
+    fixed here rather than per-caller.
+    """
+    try:
+        import yaml as _pyyaml  # noqa: WPS433 (deliberate optional dependency)
+    except ImportError:
+        _pyyaml = None
+    if _pyyaml is not None:
+        loaded = _pyyaml.safe_load(text)
+        return {} if loaded is None else loaded
     lines = _yaml_preprocess(text)
     if not lines:
         return {}

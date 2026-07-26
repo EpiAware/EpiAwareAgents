@@ -63,6 +63,18 @@ else
   say "WARNING: no docker group found — install Docker before enabling timers"
 fi
 
+# --- 1b. host Python prerequisites ------------------------------------------
+# Host-side deterministic code (bin/poll-mentions via bin/lib_mentions.py,
+# jobs/70-report/aggregate.py, scripts/budget.sh) reads the policy/*.yaml files
+# with PyYAML. It is the parser of record for those files (the stdlib subset
+# fallback does not accept their folded block scalars). Ensure it is present.
+if python3 -c 'import yaml' 2>/dev/null; then
+  say "python3 PyYAML present"
+else
+  say "WARNING: python3 PyYAML missing — install it (apt: python3-yaml, or"
+  say "         pip install pyyaml) before enabling timers; poll-mentions needs it"
+fi
+
 # --- 2. root-owned code tree (agent has NO write) ---------------------------
 # The checkout itself is placed by scripts/deploy.sh (as root, at a signed
 # pinned tag). Here we only create and lock down the parent.

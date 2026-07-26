@@ -1,0 +1,45 @@
+# policy/prices.yaml — API-equivalent price table for accounting (DESIGN §2.2).
+#
+# NOT load-bearing in v1: the claude-code adapter reads the backend's own
+# reported cost (`total_cost_usd`) into each usage_sample event, and
+# jobs/70-report/aggregate.py sums that directly — it never multiplies tokens by
+# a price here. This table exists so a session that reports tokens but NOT a
+# cost (or a future backend/adapter that doesn't surface cost) can still be
+# priced for the /usage page and the weekly spend line, and so the
+# "api_equivalent" framing of subscription usage (DESIGN §7.3) has a single
+# documented source of numbers.
+#
+# Prices are USD per MILLION tokens, transcribed from the dated snapshot in
+# docs/reference/claude-code-recommendations.md §7. RE-VERIFY at every monthly
+# image rebuild — pricing moves (e.g. the Sonnet intro price below expires
+# 2026-08-31). Keyed by the same tier names as models.yaml (ids live ONLY in
+# models.yaml; this file is prices, not identity).
+
+currency: USD
+per: 1000000            # prices are per 1,000,000 tokens
+
+tiers:
+  high:                 # claude-opus-5
+    input: 5.0
+    output: 25.0
+    cache_read: 0.5     # ~= input * 0.1 with prompt caching (snapshot §7)
+  mid:                  # claude-sonnet-5
+    input: 3.0          # standard; intro 2.0 through 2026-08-31
+    output: 15.0        # standard; intro 10.0 through 2026-08-31
+    cache_read: 0.3
+    intro:
+      input: 2.0
+      output: 10.0
+      until: "2026-08-31"
+  low:                  # claude-haiku-4-5
+    input: 1.0
+    output: 5.0
+    cache_read: 0.1
+
+# Notes:
+#   * The Batch API's flat -50% is NOT applied to the interactive agent loops
+#     the fleet runs; it is only relevant to offline summarisation, so it is not
+#     encoded here (DESIGN §7.1 note).
+#   * These figures describe the subscription's usage in API-equivalent terms
+#     for reporting only — the fleet runs on the Max plan (D4), it is not billed
+#     per token unless AUTH_MODE=api (the metered fallback, policy/budget.yaml).

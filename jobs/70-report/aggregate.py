@@ -125,8 +125,14 @@ def aggregate_actions(events):
         if not atype:
             continue
         url = ev.get("url") or ""
-        if url and not ORG_URL_RE.match(url):
-            continue                       # renderer boundary: org URLs only
+        if not ORG_URL_RE.match(url):
+            continue                       # renderer boundary: every listed
+                                           # action needs a valid org URL. Drop
+                                           # empty/non-org urls here rather than
+                                           # emit url:"" and fail build.py
+                                           # --validate (daily.schema.json). url
+                                           # is optional in log-event for these
+                                           # types, so this input is permitted.
         actions.append({
             "type": atype,
             "repo": ev.get("repo"),

@@ -10,7 +10,7 @@ EpiAwareAgents is a single public repo (`EpiAware/EpiAwareAgents`) that defines 
 
 1. **GitHub App, not a bot account.** All actions run as `epiaware-agent[bot]` via per-job, per-repo, 1-hour installation tokens minted by a host-side broker whose key and code both live in a root-owned tree the agent user cannot write. A dormant machine account exists only to prevent mention-name squatting. Seabbs-bot is structurally unreachable from the fleet.
 2. **Security lives in the harness, and the two host-side trust points are hardened.** One fresh container per work unit, no host mounts of the credential store, egress control, single-repo short-lived tokens, and server-side rulesets. Critically, the two places the design leaves the container — the **push guard** and the **token broker** — are rebuilt so an injected container cannot escape to the host (see §4.5, §3.3): the push guard treats the workspace as a *bag of bytes*, never as a git repo, and the broker code is root-owned.
-3. **GitHub is the database.** Durable job state is labels, marker comments, deterministic branch names, and a private reports repo (`EpiAware/epiaware-agent-reports`). Host disk holds only ephemeral, reconstructible state. Every external write is guarded by a deterministic existence check.
+3. **GitHub is the database.** Durable job state is labels, marker comments, deterministic branch names, and a private reports repo (`EpiAware/EpiAwareAgentReports`). Host disk holds only ephemeral, reconstructible state. Every external write is guarded by a deterministic existence check.
 4. **Three model tiers, config-pinned** (`high`=Opus, `mid`=Sonnet, `low`=Haiku in `policy/models.yaml`). Thresholds and caps are **calibrated from two weeks of shadow-mode measurement, never assumed a priori.** A metered-API limp-home mode is capped and *actually exercised monthly*.
 5. **Scripts report, the model narrates, and silence is alarmed off-host.** Deterministic scripts aggregate structured events into a daily JSON record in the **private** reports repo; one small Haiku call writes the human narrative; the rendered site is served **tailnet-only via Tailscale** (never public Pages — the reports channel is not an exfil sink or recon feed); a **GitHub-hosted dead-man's-switch Action** in the reports repo emails Sam if the report goes stale, so the single most likely failure — the desktop quietly stops — cannot go unnoticed.
 6. **The pipeline self-throttles to the human, not to a clock.** Implementation dequeues are gated on *outstanding review debt*, not a per-night PR count, so the fleet never manufactures a backlog Sam cannot review.
@@ -21,14 +21,14 @@ EpiAwareAgents is a single public repo (`EpiAware/EpiAwareAgents`) that defines 
 |---|---|---|
 | R1 | Non-authorized mentions: silent ignore vs polite decline | **Tiered (revised from earlier silent-ignore).** True outsiders → silent ignore (oracle/spam defence). Verified org members (`author_association ∈ {OWNER,MEMBER}`, resolved by numeric ID) who are not authorized → **one canned reply, rate-limited to once per user per repo per 30 days**, pointing them at `@Seabbs`. Restores "politely decline" for exactly the people the brief meant, without turning the bot into a privilege-probing oracle for anonymous accounts. |
 | R2 | Mention job model tier | **Sonnet** for substantive requests, Haiku for label/comment-only. Injection risk handled by the *tightest tool profile*, not a weaker model. |
-| R3 | Design tier | **Sonnet default; Opus only for `difficulty:hard` or code-owner `design:deep`.** |
+| R3 | Design tier | ~~Sonnet default; Opus by exception~~ **Revised by D5: Opus default; Sonnet only for `difficulty:easy` designs.** |
 | R4 | Unstick tier | **Sonnet** (git surgery is where Haiku fails). |
 | R5 | Mention discovery | **REST `since`-polling with ETags**, real Markdown parsing (§5.4). |
 | R6 | Push location | **Host-side, byte-level.** LLM proposes; `bin/finish-job` applies a validated *patch* onto a fresh host clone with git hooks/config disabled (§4.5). All GitHub *mutations* (not just pushes) go through a host-side write mediator (§4.6). |
 | R7 | Harness self-update | **Pinned, signed tag; root-owned code tree**; `scripts/deploy.sh` makes the compliant bump a one-command path. |
-| R8 | Report stack | **Python/Jinja2; data + site in private `EpiAware/epiaware-agent-reports`**, JSON schema is the contract; site served tailnet-only via Tailscale (§6.5). |
+| R8 | Report stack | **Python/Jinja2; data + site in private `EpiAware/EpiAwareAgentReports`**, JSON schema is the contract; site served tailnet-only via Tailscale (§6.5). |
 | R9 | Stuck tracking | **Attention store canonical** + `ea:agent-stuck` label on the item. |
-| R10 | Escalation | **Deferred to v3 and off by default.** v1/v2 use Monday-morning human unsticking. If built, ≤2 Opus sessions/week, terminal-state enforced (§5.10). |
+| R10 | Escalation | ~~Deferred to v3, off by default~~ **Revised by D5: ships in v2, nightly** (v1 stays read-mostly with Monday-morning human unsticking). Opus, ≤3 items/night, terminal-state enforced, `severity=review` excluded (§5.10). |
 | R11 | Cron placement | **Two windows** (evening 21:00–01:30, early-morning 03:00–06:30), via **systemd timers with `Persistent=true`** (not plain cron), so a sleeping desktop catches up on wake (§5.11). |
 | R12 | Branch names | **`epiaware-agent/<job>/<n>[-slug]`**, slug through a strict allowlist transform (§4.10). |
 | R13 | Implementation throttle | **Gated on outstanding review debt (≤3 open agent PRs awaiting human review), not a per-night count** (§5.7). Easy-only for the first month. |
@@ -40,9 +40,11 @@ EpiAwareAgents is a single public repo (`EpiAware/EpiAwareAgents`) that defines 
 
 | # | Decision | Effect |
 |---|---|---|
-| D1 | **Reports are private, not public Pages.** Data + site live in private `EpiAware/epiaware-agent-reports` (readable by org members on github.com); the HTML site is built on the host and served **tailnet-only** via `tailscale serve` — Funnel never enabled. | §2.3, §6 rewritten accordingly. Removes the public exfil-sink/recon channel entirely; reports may carry richer internal detail. |
+| D1 | **Reports are private, not public Pages.** Data + site live in private `EpiAware/EpiAwareAgentReports` (readable by org members on github.com); the HTML site is built on the host and served **tailnet-only** via `tailscale serve` — Funnel never enabled. | §2.3, §6 rewritten accordingly. Removes the public exfil-sink/recon channel entirely; reports may carry richer internal detail. |
 | D2 | **Cross-package feedback loop.** All jobs emit cheap structured `observation` events; a weekly Opus **retrospective** clusters them and feeds findings back into shared org tooling/standards repos (issues) and this repo's own conventions (human-reviewed PRs). | New job `55-retro`, §5.9. |
 | D3 | **Ground every mechanism in current official Anthropic/Claude Code docs.** A dated snapshot lives at `docs/reference/claude-code-recommendations.md`; notable consequences: Claude Code's **native OS-level sandbox** (network domain allowlist + credential masking) is enabled inside containers from v1 (§4.4), **hooks** provide an extra deterministic guardrail layer (§8), and the docs' explicit "API keys, not subscription auth, for automation" position is cited in the budget honesty section (§7.3). |
+| D4 | **Auth posture: subscription (Max) it is.** The org lead ratified running on Max-plan auth with the documented-path caveat understood (P17): the fleet uses the Max credential, keeps volume plausibly-one-developer's, and retains the capped metered fallback + monthly fallback exercise + pre-written posture-switch trigger. | §7.3–7.4 stand as written; §12 Q8 resolved. |
+| D5 | **Nightly high-power restored.** £200 Max 20x is judged sufficient for Opus nightly. The design pass runs **Opus by default** (Sonnet only for `difficulty:easy`), and the **escalation agent moves from v3-off-by-default to v2, nightly**, with its caps and terminal-state enforcement intact. Shadow-mode calibration still sets the exact caps. | R3, R10 revised; §5.5, §5.10, §7 updated. |
 
 ---
 
@@ -137,12 +139,12 @@ EpiAware/EpiAwareAgents/
 
 Pre-commit `gitleaks` + push protection on this repo. `main` requires code-owner review (CODEOWNERS, not a named person). The agent may open PRs against its own harness but can never merge them.
 
-### 2.3 Reports repo (private `EpiAware/epiaware-agent-reports`) — decision D1
+### 2.3 Reports repo (private `EpiAware/EpiAwareAgentReports`) — decision D1
 
 Private, org-members readable. GitHub is the durable store (survives desktop rebuilds; browsable as markdown/JSON on github.com from anywhere, including a phone); the HTML site is a host-built skin served only on the tailnet.
 
 ```
-EpiAware/epiaware-agent-reports/           # PRIVATE
+EpiAware/EpiAwareAgentReports/           # PRIVATE
 ├── data/
 │   ├── schema/{daily,period,attention,observation}.schema.json
 │   ├── daily/2026/2026-07-26.json
@@ -204,7 +206,7 @@ The broker mints the **intersection** of the repo tier and the job ceiling:
 | triage / design | `issues:write, contents:read` | one repo |
 | mentions (actor) | per task type, max `contents:write, pull_requests:write, issues:write` | one repo |
 | implement / unstick / deps | `contents:write, pull_requests:write, issues:write, checks:read, actions:read` | one repo |
-| report publish | `contents:write` | epiaware-agent-reports only |
+| report publish | `contents:write` | EpiAwareAgentReports only |
 | retro (weekly) | `issues:write, contents:read` per issue filed (via `gh-write`) | one target repo per mint |
 | mirror fetch / reader role | `contents:read` or none | one repo |
 
@@ -343,9 +345,9 @@ Open issues without `ea:triaged`, cap 30/night, read-only token + `issues:write`
 
 **Execution:** claim via the bot marker comment (dedup); record `(comment_id, body_sha256)` and re-fetch at execution start, aborting on mismatch; reader emits schema-validated task JSON (enums/IDs/paths only); actor executes in a per-repo container under the tightest tool profile with a task-type-scoped token. Authorization grants *scheduling*, never elevated capability. **Mandatory single edited-in-place status comment** for authorized substantive mentions (product 2.3): claim ("On it — result in ~30 min"), queue ("Queued behind N; will run tonight"), failure ("one-line reason; flagged for Sam's morning report"). **Every bot comment carries a one-line footer** (product 3.2): "epiaware-agent is EpiAware's automated maintainer — problems? mention @Seabbs." **Refusals tiered** (R1): outsiders silent + `mention_declined` event; verified org members not authorized → one canned reply, rate-limited 1/user/repo/30d. Caps: 10 jobs/day, 3/requester/day, 5 substantive Sonnet/day (excess queued with a status comment).
 
-### 5.5 20-design — 22:00, Sonnet (Opus iff `difficulty:hard` or `design:deep`)
+### 5.5 20-design — 22:00, Opus (Sonnet for `difficulty:easy`) — D5
 
-Select `ea:design-wanted ∧ ¬ea:designed`, **coupled cap** (product 4.1 / realism 4.1): do not dequeue design while `designed ∧ unimplemented > 2 ×` the implement gate; hard cap 5/night, ≤1 Opus. Read-only checkout, no push token, `issues:write` only. **Output is a schema-constrained design record** (structured JSON committed to the reports repo + a human-readable summary comment marked `ea:m job=design`) so the implement job consumes structure, not free text (redteam M5). **The design pass confirms or overrides `difficulty:*`** as part of its output (product 5.1). Human decisions flagged as `attention_raise severity=decision`. Then `ea:designed`. A design whose base branch has moved past M commits in touched files, or older than N days, is re-queued for design rather than implemented (realism 4.1).
+Select `ea:design-wanted ∧ ¬ea:designed`, **coupled cap** (product 4.1 / realism 4.1): do not dequeue design while `designed ∧ unimplemented > 2 ×` the implement gate; hard cap 5/night. Read-only checkout, no push token, `issues:write` only. **Output is a schema-constrained design record** (structured JSON committed to the reports repo + a human-readable summary comment marked `ea:m job=design`) so the implement job consumes structure, not free text (redteam M5). **The design pass confirms or overrides `difficulty:*`** as part of its output (product 5.1). Human decisions flagged as `attention_raise severity=decision`. Then `ea:designed`. A design whose base branch has moved past M commits in touched files, or older than N days, is re-queued for design rather than implemented (realism 4.1).
 
 ### 5.6 40-unstick — 03:00, Sonnet
 
@@ -373,9 +375,9 @@ The cross-package feedback loop. Two halves:
 
 Observations that never reach the support threshold age out after 90 days. The retro never pushes to standards repos directly — issues and human-merged PRs only.
 
-### 5.10 60-escalate — v3, off by default (R10)
+### 5.10 60-escalate — 04:30 nightly, Opus, v2 (R10 revised by D5)
 
-v1/v2 default: `ea:agent-stuck` items appear on the Monday "Needs you" list and **Sam spends ~20 min unsticking them** — a human doing 3/week beats an Opus agent doing 3/week for the first six months, and it is the least-tested, highest-privilege code path. If built in v3: daily free queue check, Opus, ≤2 sessions/week, ≤3 items/session; **severity=review items are excluded from the selector** (product 1.2 — Opus must not chew on Sam's own review backlog); **terminal state enforced** (realism 4.3): after one failed escalation cycle an item becomes `ea:needs-human` and leaves all agent selectors until a human relabels — no zombies. Persistent prompt improvements → human-merged PR only.
+The high-power problem-picker from the original brief: it reads the stuck queue (`ea:agent-stuck` + failed-job events), diagnoses with full local-repo context, then **re-dispatches a Sonnet agent with a better-scoped prompt** rather than doing the work itself at Opus prices; on resolution it emits the events that clear the attention item so the morning report shows it fixed. Ships in **v2** (v1 stays read-mostly; until then `ea:agent-stuck` items appear on the Monday "Needs you" list for ~20 min of human unsticking — which also generates the ground truth to judge the agent against). Caps and guardrails survive the schedule promotion: ≤3 items/night, one diagnosis + one re-dispatch per item per night; **severity=review items are excluded from the selector** (product 1.2 — Opus must not chew on Sam's own review backlog); **terminal state enforced** (realism 4.3): after one failed escalation cycle an item becomes `ea:needs-human` and leaves all agent selectors until a human relabels — no zombies. Persistent prompt improvements → human-merged PR only.
 
 ### 5.11 Schedule (systemd timers, `Persistent=true`, Europe/London)
 
@@ -386,9 +388,10 @@ Timers, not cron, so a sleeping/off desktop **catches up missed runs on wake** �
 @hourly 00-06 mentions          # overnight discovery; execution may queue to 07:00 (product 2.4)
 21:00 sync                      # no LLM; disk + orphan-branch housekeeping ACTS
 21:15 triage                    # Haiku
-22:00 design                    # Sonnet (Opus for hard)
+22:00 design                    # Opus (Sonnet for easy) — D5
 23:00 implement                 # Sonnet, review-debt gated
 03:00 unstick                   # Sonnet
+04:30 escalate                  # Opus, v2, ≤3 items/night — D5
 05:45 budget --daily            # no LLM; BEFORE the report so the banner is fresh (product 4.2)
 06:00 report daily              # scripts + one Haiku call; push reports repo; rebuild site; SEND EMAIL
 12:00 doctor --notify           # out-of-band channel (email/ntfy), not just an event (product 4.3)
@@ -469,14 +472,14 @@ URLs: `/` (Needs-you queue + latest daily), `/day/…`, `/attention/` (+resolved
 
 ### 7.1 Tier policy (`policy/models.yaml`)
 
-`high: claude-opus-5`, `mid: claude-sonnet-5`, `low: claude-haiku-4-5` (ids and prices per the dated snapshot in `docs/reference/claude-code-recommendations.md` §7; re-verify at each image rebuild). Assignment: triage + report narrative → low; design (default), implement, review, unstick, deps, substantive mentions → mid; hard designs + weekly retro + (v3) escalation → high. Effort: triage/report `low`, mentions/unstick `medium`, design/implement/review `high`, retro/escalation `xhigh`. **No model id appears outside the adapter and `models.yaml`.**
+`high: claude-opus-5`, `mid: claude-sonnet-5`, `low: claude-haiku-4-5` (ids and prices per the dated snapshot in `docs/reference/claude-code-recommendations.md` §7; re-verify at each image rebuild). Assignment: triage + report narrative → low; easy designs, implement, review, unstick, deps, substantive mentions → mid; design (default, D5), nightly escalation (v2, D5), weekly retro → high. Effort: triage/report `low`, mentions/unstick `medium`, design/implement/review `high`, retro/escalation `xhigh`. **No model id appears outside the adapter and `models.yaml`.**
 
 ### 7.2 Per-job budgets (`--max-turns` + `timeout`)
 
 | Job | Model | Max turns | Timeout | Cap |
 |---|---|---|---|---|
 | Triage (per repo) | Haiku | 15 | 10 min | 12 repos/night |
-| Design (per issue) | Sonnet/Opus | 25 | 20 min | 5/night, ≤1 Opus, backlog-coupled |
+| Design (per issue) | Opus (Sonnet for easy) | 25 | 20 min | 5/night, backlog-coupled |
 | Implement (incl. loop) | Sonnet | 80 | 60 min | review-debt gated (≤3 open) |
 | Internal review | Sonnet | 15 | 15 min | ≤2 loops/PR |
 | Unstick (per PR) | Sonnet | 30 | 25 min | 5/night |
@@ -484,11 +487,11 @@ URLs: `/` (Needs-you queue + latest daily), `/day/…`, `/attention/` (+resolved
 | Mention job | Sonnet | 40 | 30 min | 5/day |
 | Report narrative | Haiku | 5 | 5 min | 1/day |
 | Retro (v2) | Opus | 30 | 30 min | 1 session/week, ≤2 issues filed |
-| Escalation (v3) | Opus | 40 | 45 min | 2 sessions/week |
+| Escalation (v2, D5) | Opus | 40 | 45 min | nightly, ≤3 items/night |
 
 ### 7.3 Max-plan reality — the honest section (realism §1, §3)
 
-Headless `claude -p` draws from the **same Max 20x quota** as Sam's interactive use: 5-hour rolling windows **plus a shared weekly cap**, with a smaller separate Opus allowance; Anthropic publishes no token numbers and adjusts them. **Never hard-code assumed quotas — measure and back off.** And be clear-eyed about the paperwork (D3): the current official docs name `ANTHROPIC_API_KEY` (or a `claude setup-token` OAuth token) as the supported auth for headless/CI automation and do **not** support subscription login for that use (`docs/reference/claude-code-recommendations.md` §5). So subscription-powered nightly automation is not merely quota-risky, it is outside the documented path — which is why the posture question (§12 / PAIN-POINTS P17) is a real decision, not a formality, and why the metered fallback below is mandatory rather than nice-to-have.
+Headless `claude -p` draws from the **same Max 20x quota** as Sam's interactive use: 5-hour rolling windows **plus a shared weekly cap**, with a smaller separate Opus allowance; Anthropic publishes no token numbers and adjusts them. **Never hard-code assumed quotas — measure and back off.** And be clear-eyed about the paperwork (D3): the current official docs name `ANTHROPIC_API_KEY` (or a `claude setup-token` OAuth token) as the supported auth for headless/CI automation and do **not** support subscription login for that use (`docs/reference/claude-code-recommendations.md` §5). So subscription-powered nightly automation is not merely quota-risky, it is outside the documented path — which is why the posture question was a real decision, not a formality, and why the metered fallback below is mandatory rather than nice-to-have. **The org lead has taken that decision (D4): run on Max.** Consequences accepted: keep fleet volume plausibly one developer's own use, keep the fallback exercised monthly, keep the pre-written posture-switch trigger, and treat any enforcement signal as the trigger firing — not something to argue with.
 
 - **The fleet and Sam share one weekly pool** (realism 1.2). Sam's interactive use is the **protected class**: the fleet is budgeted at **≤30–40% of *observed* weekly capacity** (not 50%), yields first, and its breaker inputs include Sam's own usage. Mention *execution* is packed into the evening window save a small daytime allowance, so "clean daytime" is real.
 - **This is a tolerated-not-guaranteed gray zone.** Weekly caps were introduced specifically to curb continuous background automation; a nightly org-maintenance robot is exactly the squeezed pattern. Realistic failure sequence: silent tightening → more limit errors → breaker amber/red → fleet degrades; account action is the tail risk, not the base case. Responses: keep volume plausibly one developer's own use (hence the small v1); **exercise the fallback monthly** (one job/week deliberately `AUTH_MODE=api`) so it is real; and write the posture-switch trigger down now — **"two red weeks in a month → metered-first at reduced scope"** — a pre-made decision, not a 3am improvisation.
@@ -504,7 +507,7 @@ Headless `claude -p` draws from the **same Max 20x quota** as Sam's interactive 
 |---|---|---|
 | Rolling 7-day API-equiv spend | (from data) | (from data) |
 | Limit/429 errors in 7 days | ≥ 2 | ≥ 5 |
-| Opus sessions in 7 days | > 2 | > 4 |
+| Opus sessions in 7 days (D5 sanctions ~1–2/night + weekly retro) | > 18 | > 25 |
 | Fallback spend this month | > £25 | > £35 |
 
 Amber: pause implementation, cut design to 2/night. Red: pause all subscription jobs except Sam-authored mentions (via fallback) + the near-free report; open an issue + site banner. **"Amber for ≥3 consecutive days" is a push notification, not just a site state** (realism 1.1). **Breaker inputs are hardened against adversarial inflation** (redteam m5): attacker-inducible signals (stuck-item volume, mention volume) are rate-limited per source and separated from real-spend signals, so a public-issue flood cannot shut the fleet down or exhaust Sam's interactive window. Recovery automatic; the breaker only ever reduces spend.
@@ -538,17 +541,17 @@ harness/run
 
 ### v1 — ships in a weekend, read-mostly (weeks 0–6)
 
-**Build:** GitHub App + single-repo 1-hour tokens (the strongest idea in the design); **root-owned code tree + hardened broker (C2) and byte-level push guard scaffold (C1) from day one** — these are cheap and are the whole security premise; fresh container per job, **no credential mount** (creds copied in/out, fixing the auth-refresh bug — C3/1.4), default seccomp, default bridge network; **systemd timers `Persistent=true`**; jobs **sync, triage (Haiku), mentions (Sonnet, comment/label actions only — no pushes), daily report**; the private `epiaware-agent-reports` repo + one-page site served via `tailscale serve` (Funnel-check in doctor) + Needs-you list + **daily email**; the **dead-man's-switch Action** (in the reports repo); native sandbox + `PreToolUse` hook config in `.claude/settings.json` (D3); disk auto-prune + orphan-branch check in sync; tiered mention refusals; `ea:needs-human` terminal label; the one-time CONTRIBUTING PR to each fleet repo; per-repo CODEOWNERS-or-allowlist precondition enforced. **v1 is also the calibration run** — log per-session cost and real limit-error behaviour to set every threshold before any PR job exists.
+**Build:** GitHub App + single-repo 1-hour tokens (the strongest idea in the design); **root-owned code tree + hardened broker (C2) and byte-level push guard scaffold (C1) from day one** — these are cheap and are the whole security premise; fresh container per job, **no credential mount** (creds copied in/out, fixing the auth-refresh bug — C3/1.4), default seccomp, default bridge network; **systemd timers `Persistent=true`**; jobs **sync, triage (Haiku), mentions (Sonnet, comment/label actions only — no pushes), daily report**; the private `EpiAwareAgentReports` repo + one-page site served via `tailscale serve` (Funnel-check in doctor) + Needs-you list + **daily email**; the **dead-man's-switch Action** (in the reports repo); native sandbox + `PreToolUse` hook config in `.claude/settings.json` (D3); disk auto-prune + orphan-branch check in sync; tiered mention refusals; `ea:needs-human` terminal label; the one-time CONTRIBUTING PR to each fleet repo; per-repo CODEOWNERS-or-allowlist precondition enforced. **v1 is also the calibration run** — log per-session cost and real limit-error behaviour to set every threshold before any PR job exists.
 
 **Deliberately absent:** implementation, design, unstick, deps, retro, escalation; egress proxy; custom seccomp; mock adapter + full test suite; attention rollups, rich tailnet site, Atom (a single page + email suffices); the full breaker (v1 uses a hard nightly session cap + a weekly spend line in the email); audit mirror + tripwire.
 
 ### v2 — the PR loop, sized by measured capacity (months 2–4)
 
-Add: design (backlog-coupled, difficulty re-validation); implement + fresh-session review (**review-debt gated**, easy-only, draft only after review passes); `finish-job` full byte-level guard + `gh-write` mediator + branch ruleset (these arrive *with* the first write capability, not before); unstick for the bot's own PRs only (never `ea:waiting-on-human`, no-debate rule); `45-deps`; `55-retro` + the observations ledger (D2); the full tailnet site with the two-contract attention store and snooze toggle; simplified breaker with thresholds from v1 data; mock adapter + `tests/`; monthly API-fallback smoke test; audit mirror + Seabbs-bot tripwire; `handover.md` and co-owned Console workspace.
+Add: design (backlog-coupled, difficulty re-validation); implement + fresh-session review (**review-debt gated**, easy-only, draft only after review passes); `finish-job` full byte-level guard + `gh-write` mediator + branch ruleset (these arrive *with* the first write capability, not before); unstick for the bot's own PRs only (never `ea:waiting-on-human`, no-debate rule); `45-deps`; `55-retro` + the observations ledger (D2); nightly `60-escalate` (D5 — capped, terminal-state enforced); the full tailnet site with the two-contract attention store and snooze toggle; simplified breaker with thresholds from v1 data; mock adapter + `tests/`; monthly API-fallback smoke test; audit mirror + Seabbs-bot tripwire; `handover.md` and co-owned Console workspace.
 
 ### v3 — hardening and luxuries, each only if v2 data earns it
 
-Egress TLS-terminating proxy (M3) + custom seccomp; reader/actor everywhere (currently mentions-only); external-PR unstick (`ea:unstick`); rollups + period narratives + Atom; **escalation agent — or, the standing recommendation, keep Monday-morning human unsticking**, since v1/v2 should prove 3 items/week is a human's job; widen implement caps/difficulty; second harness adapter iff one genuinely exists.
+Egress TLS-terminating proxy (M3) + custom seccomp; reader/actor everywhere (currently mentions-only); external-PR unstick (`ea:unstick`); rollups + period narratives + Atom; widen implement caps/difficulty; second harness adapter iff one genuinely exists. (Escalation moved to v2 by D5.)
 
 ---
 
@@ -578,7 +581,7 @@ Egress TLS-terminating proxy (M3) + custom seccomp; reader/actor everywhere (cur
 1. **GitHub App, not bot+PAT:** 1-hour single-repo tokens, unspoofable `[bot]`, API-level inability to touch workflows, one-click revocation.
 2. **Tiered mention refusal, not blanket "politely decline":** verified org members get one rate-limited reply; anonymous outsiders get silence — no privilege-probing oracle, no lost colleague.
 3. **Sonnet (tightest tool profile), not a weaker model, for tag jobs:** injection risk is handled structurally.
-4. **Sonnet-default design, Opus by exception:** avoids Opus-everywhere as the top weekly-cap consumer.
+4. **Tier-matched design pass:** Opus by default per the brief (ratified in D5), but Sonnet for `difficulty:easy` designs — high power where it earns its cost, not everywhere.
 5. **One fresh container per work unit, no credential mount:** persistence is how an injection survives overnight; the reusable secret is never mounted.
 6. **Scripts report, the model only narrates, and silence is alarmed off-host:** near-free, reproducible, publishable even when the model fails, and it cannot die silently.
 7. **"Needs you" as a two-contract store** with split `waiting-on-human`/`agent-stuck` states, delta signalling, and a vacation toggle — not a prose section that rots.
@@ -597,9 +600,9 @@ Egress TLS-terminating proxy (M3) + custom seccomp; reader/actor everywhere (cur
 3. **Difficulty taxonomy** vs existing per-repo label conventions (EpiNow2 has its own) — resolve *before* first `00-sync`.
 4. **Implementation ramp** — confirm easy-only + review-debt ≤3 for month one; who besides you may set `ea:large-change-ok` / `design:deep` (the `maintainers:` block).
 5. **Fallback cap** — is £40/month right, and does the £200 target include your interactive Max use if enforcement forces a metered split?
-6. **agent-audit location** — separate private repo, or an `audit/` tree inside `epiaware-agent-reports` (one private repo, not two — §2.3)?
-7. ~~Report privacy~~ — **resolved (D1):** private `epiaware-agent-reports` + Tailscale Serve; Pages rejected. Remaining sub-question: which devices/people go in the tailnet ACL beyond your own (any code owners)?
-8. **Anthropic posture** — comfortable with the documented gray zone (weekly cost review), or metered-first from day one at reduced scope?
+6. **agent-audit location** — separate private repo, or an `audit/` tree inside `EpiAwareAgentReports` (one private repo, not two — §2.3)?
+7. ~~Report privacy~~ — **resolved (D1):** private `EpiAwareAgentReports` + Tailscale Serve; Pages rejected. Remaining sub-question: which devices/people go in the tailnet ACL beyond your own (any code owners)?
+8. ~~Anthropic posture~~ — **resolved (D4):** subscription (Max) auth, gray zone accepted; fallback + monthly exercise + posture-switch trigger retained.
 9. **Second-maintainer intent** — should we co-own the Console workspace and grant `agent-audit` access now (handover path)?
 10. **Seabbs-bot write-access retirement** — after 4 clean weeks?
 11. **Retro targets** (D2) — enumerate the `standards_targets:` list (org `.github`, which shared tooling/template repos?), and confirm the ≤2 pattern-issues/week cap.

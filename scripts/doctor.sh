@@ -9,6 +9,10 @@
 #   orphans        local agent branches with no obvious owner (full check: sync)
 #   tailscale      Funnel MUST be OFF (P26); serve target is a static dir
 #   sandbox        nested-userns / bubblewrap support vs EA_SANDBOX_MODE (P28)
+#   egress         v3 only (DESIGN §4.4, §9 v3): seccomp profile parses (always
+#                  checkable); CA present + proxy reachable/enforcing when
+#                  EA_NETWORK names the egress network (HOST-ONLY — needs a
+#                  live docker + the real network; see check_egress below)
 #
 # A blocked-severity finding (low disk, Funnel ON) makes doctor exit nonzero and,
 # with --notify, sends an OUT-OF-BAND alert via EA_NOTIFY_CMD (a dashboard cannot
@@ -18,7 +22,7 @@
 #   scripts/doctor.sh [--notify] [--check <name>] [--quiet]
 #     --notify           push the summary off-host via $EA_NOTIFY_CMD
 #     --check <name>     run only one check (disk|docker|token|journals|
-#                        orphans|tailscale|sandbox); repeatable
+#                        orphans|tailscale|sandbox|egress); repeatable
 #     --quiet            print only problems + the final summary
 set -euo pipefail
 
@@ -46,6 +50,12 @@ EA_SUDO="${EA_SUDO-sudo -n}"
 EA_ORG="${EA_ORG:-EpiAware}"
 EA_HANDLE="${EA_HANDLE:-epiaware-agent}"
 EA_NOTIFY_CMD="${EA_NOTIFY_CMD:-}"
+# v3 egress proxy (DESIGN §4.4, §9 v3; deploy/host.env.example, deploy/README.md).
+EA_NETWORK="${EA_NETWORK:-bridge}"
+EA_SECCOMP="${EA_SECCOMP:-$EA_CODE_ROOT/EpiAwareAgents/containers/seccomp.json}"
+EA_EGRESS_CA_DIR="${EA_EGRESS_CA_DIR:-$EA_ROOT/secrets/egress-ca}"
+EA_EGRESS_PROXY_NAME="${EA_EGRESS_PROXY_NAME:-epiaware-egress-proxy}"
+EA_EGRESS_PROBE_HOST="${EA_EGRESS_PROBE_HOST:-raw.githubusercontent.com}"  # MUST be blocked
 
 # --- args -------------------------------------------------------------------
 NOTIFY=0 QUIET=0
@@ -59,7 +69,7 @@ while [ $# -gt 0 ]; do
     *) warn "unknown arg: $1"; exit 2 ;;
   esac
 done
-[ -n "$CHECKS" ] || CHECKS="disk docker token journals orphans tailscale sandbox"
+[ -n "$CHECKS" ] || CHECKS="disk docker token journals orphans tailscale sandbox egress"
 
 # --- findings accumulation --------------------------------------------------
 # Each finding: "<severity>\t<check>\t<message>". Severity: blocked > warn > ok.
@@ -257,6 +267,86 @@ check_sandbox() {
   esac
 }
 
+# --- 8. v3 egress proxy (DESIGN §4.4, §9 v3; PAIN-POINTS P11/P16) -----------
+# (c) seccomp file parses — CHECKABLE ANYWHERE (just needs python3 + the repo
+#     checkout; no docker, no host wiring). Runs regardless of EA_NETWORK so a
+#     broken profile is caught before anyone flips EA_SECCOMP on.
+# (b) CA present + (a) proxy reachable/enforcing — HOST-ONLY: (b) needs the
+#     install-time-generated CA on THIS host; (a) needs a live docker daemon
+#     and the real epiaware-egress network/proxy container running. Both are
+#     skipped (not failed) when EA_NETWORK is still the v1/v2 default
+#     ("bridge"), since v3 simply isn't turned on yet.
+check_egress() {
+  if [ -r "$EA_SECCOMP" ]; then
+    if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$EA_SECCOMP" >/dev/null 2>&1; then
+      record ok egress "seccomp profile parses: $EA_SECCOMP"
+    else
+      record blocked egress "seccomp profile is not valid JSON: $EA_SECCOMP"
+    fi
+  else
+    record warn egress "seccomp profile not found/readable at $EA_SECCOMP (EA_SECCOMP unset in host.env -> v1/v2 default profile is in effect)"
+  fi
+
+  if [ "$EA_NETWORK" = "bridge" ]; then
+    record ok egress "EA_NETWORK=bridge (v1/v2 posture) — proxy/CA checks skipped, not applicable yet"
+    return
+  fi
+
+  # --- (b) CA present (HOST-ONLY: generated at install, never in the repo) --
+  if [ -r "$EA_EGRESS_CA_DIR/cert.pem" ] && [ -r "$EA_EGRESS_CA_DIR/key.pem" ]; then
+    record ok egress "egress proxy CA present: $EA_EGRESS_CA_DIR"
+  else
+    record blocked egress "egress proxy CA missing/unreadable under $EA_EGRESS_CA_DIR — generate it at install (deploy/README.md 'Generate the private CA') before EA_NETWORK=$EA_NETWORK can work"
+  fi
+
+  # --- (a) proxy reachable + enforcing (HOST-ONLY: needs docker + the live
+  #     network). Runs a THROWAWAY probe container, on the SAME network, using
+  #     the already-required pinned runner image (it already has curl —
+  #     containers/Dockerfile.agent), attempting one known-FORBIDDEN host
+  #     (must be blocked) and one known-ALLOWED host (must be reachable).
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    record warn egress "docker not reachable — cannot probe the live egress proxy from here"
+    return
+  fi
+  if ! docker network inspect "$EA_NETWORK" >/dev/null 2>&1; then
+    record blocked egress "EA_NETWORK=$EA_NETWORK set but that docker network does not exist — bring it up per deploy/README.md"
+    return
+  fi
+  if ! docker ps --filter "name=^/${EA_EGRESS_PROXY_NAME}\$" --filter status=running -q 2>/dev/null | grep -q .; then
+    record blocked egress "egress proxy container '$EA_EGRESS_PROXY_NAME' is not running on $EA_NETWORK"
+    return
+  fi
+  if [ -z "$EA_IMAGE" ]; then
+    record warn egress "EA_IMAGE unset — cannot run the live-enforcement probe (needs curl from the pinned runner image)"
+    return
+  fi
+
+  local probe_forbidden probe_allowed pfrc parc
+  set +e
+  probe_forbidden="$(docker run --rm --network "$EA_NETWORK" --user 1500:1500 \
+      "$EA_IMAGE" curl -m 8 -sS -o /dev/null -w '%{http_code}' \
+      "https://${EA_EGRESS_PROBE_HOST}/" 2>/dev/null)"
+  pfrc=$?
+  probe_allowed="$(docker run --rm --network "$EA_NETWORK" --user 1500:1500 \
+      "$EA_IMAGE" curl -m 8 -sS -o /dev/null -w '%{http_code}' \
+      "https://api.github.com/zen" 2>/dev/null)"
+  parc=$?
+  set -e
+
+  # blocked = curl failed outright (TLS/connect refused by the proxy) OR the
+  # proxy answered with its own 403. Either counts as "denied" here.
+  if [ "$pfrc" -ne 0 ] || [ "$probe_forbidden" = "403" ]; then
+    record ok egress "forbidden host ($EA_EGRESS_PROBE_HOST) is blocked, as required"
+  else
+    record blocked egress "forbidden host ($EA_EGRESS_PROBE_HOST) was REACHABLE (http $probe_forbidden) through $EA_NETWORK — proxy is not enforcing (redteam M3)"
+  fi
+  if [ "$parc" -eq 0 ] && [ "$probe_allowed" = "200" ]; then
+    record ok egress "allowed host (api.github.com) reachable through the proxy"
+  else
+    record warn egress "allowed host (api.github.com) not reachable through the proxy (rc=$parc, http=${probe_allowed:-<none>}) — jobs may fail closed"
+  fi
+}
+
 # --- run selected checks ----------------------------------------------------
 want disk      && check_disk      || true
 want docker    && check_docker    || true
@@ -265,6 +355,7 @@ want journals  && check_journals  || true
 want orphans   && check_orphans   || true
 want tailscale && check_tailscale || true
 want sandbox   && check_sandbox   || true
+want egress    && check_egress    || true
 
 # --- summarise --------------------------------------------------------------
 # awk (not grep -c) so an empty section yields a clean "0" with no stray newline.

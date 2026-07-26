@@ -1,0 +1,85 @@
+# containers/Dockerfile.proxy — the v3 egress-filtering forward proxy
+# (DESIGN §4.4, §9 v3; PAIN-POINTS P11/P16). Every job container's egress is
+# routed through ONE instance of this image on the `epiaware-egress` Docker
+# network (deploy/README.md "v3 egress proxy"). It TLS-terminates using a
+# PRIVATE CA generated on the HOST at install (NEVER baked into this image,
+# NEVER committed — see deploy/README.md "Generate the private CA") and
+# allowlists specific host+path combinations via containers/proxy-addon.py.
+#
+# WHY MITMPROXY (boring-tool justification, per the build brief): the job here
+# is "terminate TLS, then run a small Python allowlist function per request,
+# then forward or refuse". mitmproxy is a single, actively maintained,
+# widely-deployed OSS tool that does exactly that with a first-class addon API
+# (proxy-addon.py) — it is not a bespoke MITM implementation, it needs no
+# custom TLS/HTTP parsing code of our own, and it is the same tool most
+# "corporate egress filtering proxy" write-ups reach for. The alternative
+# (Squid + custom ICAP, or hand-rolled TLS termination) is more code to keep
+# alive for a solo maintainer, for no extra capability we need here.
+#
+# This image, like containers/Dockerfile.agent, is CATTLE: non-root, pinned
+# base + pinned mitmproxy version, no secrets baked in, rebuilt on the same
+# monthly cadence (see Dockerfile.agent's MONTHLY-REBUILD POLICY comment —
+# the same policy applies here: bump ARGs in one PR, log the diff, smoke-test
+# before promoting the new digest into EA_EGRESS_PROXY_IMAGE, deploy/host.env).
+#
+# NOTHING SECRET lives in this image. The CA cert+key are bind-mounted
+# read-only at container start from a host-generated directory
+# (EA_EGRESS_CA_DIR, deploy/host.env.example) — they are never `COPY`'d in,
+# never a layer, and never committed (CLAUDE.md hard rule 6).
+
+# TODO(monthly): pin to a specific sha256 digest at each verified rebuild, e.g.
+#   FROM python@sha256:REPLACE_WITH_PINNED_BASE_DIGEST
+FROM python:3.12-slim
+
+# --- pinned mitmproxy version (bumped only at the monthly rebuild) ----------
+# PLACEHOLDER: set the exact version your monthly rebuild verified, then pin
+# it here. Never `pip install mitmproxy` unpinned (realism 1.5 — same
+# "moving CLI dependency" risk Dockerfile.agent documents for the claude CLI:
+# an upgrade can silently change addon-hook behaviour or CLI flags).
+ARG MITMPROXY_VERSION=0.0.0
+# TODO(monthly): pin the exact mitmproxy release, e.g. MITMPROXY_VERSION=11.1.3
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/home/egress
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    pip install --no-cache-dir "mitmproxy==${MITMPROXY_VERSION}"
+
+# --- non-root user (distinct uid from the job-container uid 1500, so a
+# `docker inspect` / process listing never confuses the two roles) ----------
+RUN set -eux; \
+    groupadd --gid 1600 egress; \
+    useradd --uid 1600 --gid 1600 --create-home --home-dir /home/egress \
+        --shell /usr/sbin/nologin egress; \
+    mkdir -p /home/egress/.mitmproxy /var/log/epiaware-egress; \
+    chown -R 1600:1600 /home/egress /var/log/epiaware-egress
+
+COPY --chown=1600:1600 proxy-addon.py /opt/epiaware-egress/proxy-addon.py
+COPY --chown=1600:1600 proxy-entrypoint.sh /opt/epiaware-egress/proxy-entrypoint.sh
+RUN chmod 0555 /opt/epiaware-egress/proxy-entrypoint.sh
+
+# Mount points, declared for documentation only — nothing is baked here:
+#   /etc/epiaware-egress/ca      (ro) host-generated private CA (cert + key)
+#   /etc/epiaware-egress/egress  (ro) policy/egress/*.txt, this repo's checkout
+#   /var/log/epiaware-egress     (rw) access.jsonl (best-effort; stdout is the
+#                                 guaranteed sink — see proxy-addon.py)
+VOLUME ["/var/log/epiaware-egress"]
+
+USER 1600:1600
+WORKDIR /home/egress
+
+# EA_PROXY_MODE=transparent (default, needs no client cooperation — see
+# deploy/README.md) or =regular (explicit CONNECT proxy, for manual/doctor.sh
+# debugging). EA_PROXY_PORT is the listening port for whichever mode.
+ENV EA_PROXY_MODE=transparent \
+    EA_PROXY_PORT=8443 \
+    EA_EGRESS_ALLOWLIST_DIR=/etc/epiaware-egress/egress \
+    EA_EGRESS_LOG_FILE=/var/log/epiaware-egress/access.jsonl
+
+ENTRYPOINT ["/opt/epiaware-egress/proxy-entrypoint.sh"]

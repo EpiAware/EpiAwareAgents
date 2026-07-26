@@ -1,0 +1,29 @@
+# deploy/egress/mentions.txt — v3 egress allowlist for the `mentions` job-kind
+# (30-mentions, reader+actor split, Sonnet/Haiku). DESIGN §4.4, §9 v3;
+# containers/proxy-addon.py.
+#
+# Format: one rule per line, "<host> <path-prefix>". A path-prefix of "/"
+# allows every path on that host. Blank lines and "#" comments are ignored.
+# Safe placeholders only (CLAUDE.md hard rule 6 / DESIGN §4.2).
+#
+# mentions is the highest-hostility input (DESIGN §2.5) — the reader stage has
+# no write credential at all, and both stages only comment/label in v1/v2 (no
+# pushes here, DESIGN §9 v1). No registry hosts: no package build/test happens
+# in a mentions container.
+#
+# NOTE regardless of this file: containers/proxy-addon.py hard-blocks the
+# user-content host list (*.github.io, raw.githubusercontent.com,
+# gist.githubusercontent.com, objects.githubusercontent.com) UNCONDITIONALLY,
+# for every job-kind — this is the exact channel DESIGN §4.4/redteam M3 calls
+# out, and mentions is where an attacker controls the most free text, so this
+# hard block matters most here.
+
+# Claude Code API calls (the model call itself).
+api.anthropic.com /
+
+# GitHub REST/GraphQL API: read the mention thread, post the canned/authored
+# reply, apply labels.
+api.github.com /
+
+# Archive downloads (fixed core host, DESIGN §4.4).
+codeload.github.com /

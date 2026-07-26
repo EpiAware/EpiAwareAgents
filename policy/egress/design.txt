@@ -1,0 +1,26 @@
+# deploy/egress/design.txt — v3 egress allowlist for the `design` job-kind
+# (20-design, Opus default / Sonnet for difficulty:easy). DESIGN §4.4, §9 v3;
+# containers/proxy-addon.py.
+#
+# Format: one rule per line, "<host> <path-prefix>". A path-prefix of "/"
+# allows every path on that host. Blank lines and "#" comments are ignored.
+# Safe placeholders only (CLAUDE.md hard rule 6 / DESIGN §4.2).
+#
+# design reads the issue + repo source (from the local mirror clone) and
+# writes a schema-constrained design record — it never runs Julia/R tooling
+# or a package installer, so it gets NO registry hosts.
+#
+# NOTE regardless of this file: containers/proxy-addon.py hard-blocks the
+# user-content host list (*.github.io, raw.githubusercontent.com,
+# gist.githubusercontent.com, objects.githubusercontent.com) UNCONDITIONALLY,
+# for every job-kind.
+
+# Claude Code API calls (the model call itself).
+api.anthropic.com /
+
+# GitHub REST/GraphQL API: read the issue/repo metadata, post the design record.
+api.github.com /
+
+# Archive downloads (fixed core host, DESIGN §4.4); not expected to be
+# exercised by design given the local-mirror clone.
+codeload.github.com /

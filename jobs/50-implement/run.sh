@@ -1,24 +1,41 @@
 #!/usr/bin/env bash
 # 50-implement — 23:00, Sonnet (mid tier), actor + a fresh-context reviewer.
-# THE crown-jewel job and where the WRITE PATH turns on (DESIGN §5.7, §9 v2).
+# THE crown-jewel job and where the WRITE PATH turns on (DESIGN §5.7, §9 v2/v3).
 #
 # Throttle by REVIEW DEBT, not the clock (R13): do not dequeue while > 3 open
-# agent PRs await human review. Easy-only for now: select
-#   ea:designed ∧ difficulty:easy ∧ ¬ea:in-progress ∧ ¬ea:waiting-on-human
-#   ∧ ¬ea:agent-stuck ∧ ¬ea:needs-human ∧ no open PR for the issue,
+# agent PRs await human review. Select
+#   ea:designed ∧ difficulty:<ALLOWED FOR THIS REPO> ∧ ¬ea:in-progress
+#   ∧ ¬ea:waiting-on-human ∧ ¬ea:agent-stuck ∧ ¬ea:needs-human
+#   ∧ no open PR for the issue,
 # in an ordered carry-over queue; stop dequeuing at 01:00.
+#
+# The allowed difficulty:* set is a POLICY-CONTROLLED, OPT-IN RAMP (DESIGN §9
+# v3 "widen implement caps/difficulty"), never a clock or a model decision:
+# policy/repos.yaml `implement_difficulty:` defaults to ["easy"] fleet-wide;
+# widening to ["easy","medium"] or ["easy","medium","hard"] is a reviewed edit
+# to that file, per repo or fleet-wide. implement.py.allowed_difficulties()
+# and effort_for() are the single place this is read; run.sh never decides it
+# itself. Widening WHICH issues get worked NEVER widens the blast radius of any
+# ONE PR — the 400-line diff cap and the declared-file-set push guard
+# (bin-host/finish-job) are unchanged by this knob, and medium/hard only ever
+# get a documented, CEILING-CLAMPED extra turns/timeout budget (below), never
+# an unbounded one.
 #
 # Per issue, ONE deterministic container flow (the MODEL never decides selection,
 # never pushes, never opens/merges a PR — the host does all of that in code):
-#   1. prepare: load+validate the schema-constrained design record, staleness /
-#      dedup checks, claim ea:in-progress, stage the actor task + declared set.
+#   1. prepare: re-validate difficulty is still in the repo's allowed set,
+#      load+validate the schema-constrained design record, staleness/dedup
+#      checks, claim ea:in-progress, stage the actor task + declared set, and
+#      compute this issue's (ceiling-clamped) actor turns/timeout for its
+#      difficulty.
 #   2. actor container implements from the design, STAYING inside the declared
 #      file set, and runs the package tests locally.
 #      - first step re-validates difficulty; on disagreement we relabel + dequeue
 #        WITHOUT burning an ea:attempts count.
 #   3. a SEPARATE fresh reviewer container (role reviewer) applies the changeset,
 #      runs the tests, and returns a verdict; the actor fixes findings — max 2
-#      loops.
+#      loops. The reviewer's own turns/timeout do NOT scale with difficulty
+#      (DESIGN §7.2's single review row) — only the review-loop COUNT is capped.
 #   4. only AFTER internal review passes: push the branch via bin-host/finish-job
 #      (byte-level guard), open a DRAFT PR via gh-write, rewrite the body from the
 #      final diff, flip to ready, label ea:waiting-on-human + raise an attention
@@ -54,6 +71,11 @@ mkdir -p -- "$IMPL_STATE" "$EA_WORK"
 REVIEW_DEBT_LIMIT="${EA_IMPL_REVIEW_DEBT:-$EA_REVIEW_DEBT_GATE}"  # >N open agent PRs → do not dequeue (shared gate, MINOR-3)
 MAX_ISSUES="${EA_IMPL_MAX_ISSUES:-8}"           # host safety bound on a single run
 MAX_REVIEW_LOOPS="${EA_IMPL_REVIEW_LOOPS:-2}"   # ≤2 loops/PR (DESIGN §7.2)
+# the "easy" baseline (DESIGN §7.2) AND the fallback if prepare's own
+# difficulty-scaled figures are ever absent; implement.py's effort_for() reads
+# these SAME two env vars for its "easy" entry, so this is the one place that
+# number is set. medium/hard get their own (ceiling-clamped) values from
+# policy/repos.yaml `implement_effort:`, computed per-issue by prepare.
 ACTOR_MAX_TURNS="${EA_IMPL_ACTOR_TURNS:-80}"
 ACTOR_TIMEOUT="${EA_IMPL_ACTOR_TIMEOUT:-3600}"  # 60 min
 REVIEW_MAX_TURNS="${EA_IMPL_REVIEW_TURNS:-15}"
@@ -161,15 +183,22 @@ while IFS=$'\t' read -r repo _tier _poll; do
     attempt="$(printf '%s' "$prep" | python3 -c 'import json,sys; print(json.load(sys.stdin)["attempt"])')"
     large_ok="$(printf '%s' "$prep" | python3 -c 'import json,sys; print("1" if json.load(sys.stdin).get("large_change_ok") else "0")')"
     large_flag=(); [ "$large_ok" = "1" ] && large_flag=(--large-change-ok)
+    # difficulty + its BOUNDED, ceiling-clamped actor turns/timeout (DESIGN §9
+    # v3): computed host-side by implement.py's effort_for(), never by the
+    # model. Falls back to the "easy" baseline if an older prepare omits them
+    # (defence in depth; prepare always sets both today).
+    difficulty="$(printf '%s' "$prep" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("difficulty","easy"))')"
+    actor_max_turns="$(printf '%s' "$prep" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("actor_max_turns", '"$ACTOR_MAX_TURNS"'))')"
+    actor_timeout="$(printf '%s' "$prep" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("actor_timeout_s", '"$ACTOR_TIMEOUT"'))')"
     processed=$((processed + 1))
-    log-event job_started job=implement "repo=$repo" "number=$number" >/dev/null 2>&1 || true
+    log-event job_started job=implement "repo=$repo" "number=$number" "difficulty=$difficulty" >/dev/null 2>&1 || true
 
     # 2b. ACTOR container: implement from the design, run tests. Mid tier, actor.
     set +e
     aws="$(EA_GH_TOKEN="$tok" ea-spawn --job-id "$job_id-a" --job-kind implement \
             --repo "$repo" --ref "$base" --tier mid --role actor --effort medium \
-            --task-file "$actortask" --max-turns "$ACTOR_MAX_TURNS" \
-            --unit-timeout "$ACTOR_TIMEOUT")"
+            --task-file "$actortask" --max-turns "$actor_max_turns" \
+            --unit-timeout "$actor_timeout")"
     arc=$?
     set -e
     if [ "$arc" -ne 0 ] || [ -z "${aws:-}" ]; then
@@ -191,7 +220,8 @@ while IFS=$'\t' read -r repo _tier _poll; do
       newdiff="$(printf '%s' "$coll" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("difficulty","medium"))')"
       ea_warn "$repo#$number: actor reassessed difficulty -> $newdiff (relabel, no attempt)"
       EA_GH_TOKEN="$tok" python3 "$HERE/implement.py" relabel-diff --repo "$repo" \
-        --number "$number" --difficulty "$newdiff" --job-id "$job_id" || true
+        --number "$number" --difficulty "$newdiff" --from-difficulty "$difficulty" \
+        --job-id "$job_id" || true
       python3 "$HERE/implement.py" mark-done --repo "$repo" --number "$number" \
         --state-dir "$IMPL_STATE" || true
       rm -f -- "$actortask" "$designf" "$declaredf" "$bundlef"; continue
@@ -242,8 +272,8 @@ while IFS=$'\t' read -r repo _tier _poll; do
       set +e
       fws="$(EA_GH_TOKEN="$tok" ea-spawn --job-id "$job_id-f$loop" --job-kind implement \
               --repo "$repo" --ref "$base" --tier mid --role actor --effort medium \
-              --task-file "$fixtask" --max-turns "$ACTOR_MAX_TURNS" \
-              --unit-timeout "$ACTOR_TIMEOUT")"
+              --task-file "$fixtask" --max-turns "$actor_max_turns" \
+              --unit-timeout "$actor_timeout")"
       frc=$?
       set -e
       rm -f -- "$fixtask"

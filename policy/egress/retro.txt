@@ -1,0 +1,27 @@
+# deploy/egress/retro.txt — v3 egress allowlist for the `retro` job-kind
+# (55-retro, weekly, Opus / high tier, D2). DESIGN §4.4, §9 v3;
+# containers/proxy-addon.py.
+#
+# Format: one rule per line, "<host> <path-prefix>". A path-prefix of "/"
+# allows every path on that host. Blank lines and "#" comments are ignored.
+# Safe placeholders only (CLAUDE.md hard rule 6 / DESIGN §4.2).
+#
+# retro clusters the week's `observation` events and files issues on shared
+# org tooling repos (still `EpiAware/*` only, ea-spawn enforces that prefix
+# regardless of this file) — it reads/writes via the API only, no package
+# build/test, so NO registry hosts.
+#
+# NOTE regardless of this file: containers/proxy-addon.py hard-blocks the
+# user-content host list (*.github.io, raw.githubusercontent.com,
+# gist.githubusercontent.com, objects.githubusercontent.com) UNCONDITIONALLY,
+# for every job-kind.
+
+# Claude Code API calls (the model call itself).
+api.anthropic.com /
+
+# GitHub REST/GraphQL API: read observations context, file cross-package
+# issues via gh-write, open the conventions PR against this repo.
+api.github.com /
+
+# Archive downloads (fixed core host, DESIGN §4.4).
+codeload.github.com /

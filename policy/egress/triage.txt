@@ -1,0 +1,27 @@
+# deploy/egress/triage.txt — v3 egress allowlist for the `triage` job-kind
+# (10-triage, Haiku/low tier). DESIGN §4.4, §9 v3; containers/proxy-addon.py.
+#
+# Format: one rule per line, "<host> <path-prefix>". A path-prefix of "/"
+# allows every path on that host. Blank lines and "#" comments are ignored.
+# Safe placeholders only — no host-specific values belong in this file
+# (CLAUDE.md hard rule 6 / DESIGN §4.2).
+#
+# triage only reads issue/PR text and applies labels — it never clones a repo
+# over the network (the workspace is a local-mirror clone, DESIGN §4.3) and
+# never builds or tests package code, so it gets NO registry hosts.
+#
+# NOTE regardless of this file: containers/proxy-addon.py hard-blocks the
+# user-content host list (*.github.io, raw.githubusercontent.com,
+# gist.githubusercontent.com, objects.githubusercontent.com) UNCONDITIONALLY,
+# for every job-kind — that block cannot be un-done by adding entries here.
+
+# Claude Code API calls (the model call itself).
+api.anthropic.com /
+
+# GitHub REST/GraphQL API: read the issue, apply labels/comments via gh-write.
+api.github.com /
+
+# Archive downloads (git checkout of the pinned repo tag/ref, if ever needed
+# over HTTPS instead of the local mirror). Not expected to be used by triage
+# today; listed because it is one of the fixed core hosts (DESIGN §4.4).
+codeload.github.com /

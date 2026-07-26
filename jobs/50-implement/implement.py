@@ -15,13 +15,23 @@
 # .ea-result.json — never the model's word — and each path is re-checked against
 # the design's declared set both here and again, at the byte level, in finish-job.
 #
+# The allowed difficulty:* set is a POLICY-CONTROLLED, opt-in ramp (DESIGN §9
+# v3): policy/repos.yaml's `implement_difficulty:` (fleet default, per-repo
+# override) says which difficulty labels this job may dequeue at all — default
+# ["easy"], widened only by a reviewed config PR. See allowed_difficulties()/
+# effort_for() below. Widening WHICH issues get worked never widens the blast
+# radius of any single PR: the diff cap and declared file set are unaffected.
+#
 # Subcommands (each is one small, auditable step run by run.sh):
 #   review-debt   — count open agent PRs awaiting human review, for the throttle.
-#   select        — pick eligible ea:designed ∧ difficulty:easy issues, ordered
-#                   carry-over queue; NO write. Prints the ordered candidate list.
-#   prepare       — per issue: load+validate the design record, staleness/dedup
-#                   checks, claim (ea:in-progress), and stage the actor task file
-#                   + the declared-files list for finish-job.
+#   select        — pick eligible ea:designed ∧ difficulty:<allowed for this
+#                   repo> issues, ordered carry-over queue; NO write. Prints the
+#                   ordered candidate list.
+#   prepare       — per issue: re-validate difficulty is still allowed, load+
+#                   validate the design record, staleness/dedup checks, claim
+#                   (ea:in-progress), and stage the actor task file + the
+#                   declared-files list for finish-job + the bounded,
+#                   difficulty-scaled actor turns/timeout.
 #   collect       — read one actor container's result: reconcile changed_files
 #                   against the declared set, build the proposed-changes bundle,
 #                   surface a difficulty disagreement.
@@ -50,6 +60,11 @@ import sys
 REPO_ROOT = os.environ.get("REPO_ROOT") or os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 sys.path.insert(0, os.path.join(REPO_ROOT, "bin"))
+
+# the shared, dependency-checked YAML reader (bin/lib_mentions.py) — same
+# module 10-triage/40-unstick/45-deps already use to read policy/*.yaml, so the
+# difficulty-ramp knob below is read with the one parser the fleet trusts.
+import lib_mentions as lm  # noqa: E402  (policy/repos.yaml YAML)
 
 # load lib/gh_api by path (no .py extension, DESIGN §2.2)
 import importlib.machinery
@@ -94,6 +109,126 @@ L_NEEDS_HUMAN = "ea:needs-human"
 L_DESIGN_WANTED = "ea:design-wanted"
 L_LARGE_OK = "ea:large-change-ok"
 DIFF_EASY = "difficulty:easy"
+
+# --- the implement difficulty ramp (DESIGN §9 v3 "widen implement caps/
+# difficulty") ---------------------------------------------------------------
+#
+# The allowed-difficulty set is POLICY-CONTROLLED and OPT-IN: a repo (or the
+# fleet-wide default) widens it only by a reviewed edit to policy/repos.yaml's
+# `implement_difficulty:` list — never automatically, never from anything a
+# model decides. Absent/missing/unparsable policy fails CLOSED to easy-only, so
+# a broken config file narrows the fleet rather than silently widening it.
+#
+# Widening WHICH issues get dequeued must never widen the blast radius of any
+# ONE change: the 400-line diff cap, the declared-file-set, and caps.yaml are
+# untouched by this knob — they live in bin-host/finish-job and bin-host/
+# gh-write and are enforced identically regardless of difficulty.
+DEFAULT_ALLOWED_DIFFICULTY = frozenset({"easy"})
+
+# Bounded, documented --max-turns / timeout scaling per difficulty (DESIGN
+# §7.2's "easy" baseline stays exactly the existing EA_IMPL_ACTOR_TURNS/
+# EA_IMPL_ACTOR_TIMEOUT host knobs, so behaviour for easy-only fleets is
+# unchanged bit-for-bit). medium/hard get headroom, configurable per-repo or
+# fleet-wide via `implement_effort:` in policy/repos.yaml, but ALWAYS clamped
+# to a hard ceiling here — a policy typo can never balloon a single actor
+# container's turns/wallclock past the ceiling, whatever the file says.
+DEFAULT_EFFORT = {
+    "easy": {
+        "max_turns": int(os.environ.get("EA_IMPL_ACTOR_TURNS", "80")),
+        "timeout_s": int(os.environ.get("EA_IMPL_ACTOR_TIMEOUT", "3600")),
+    },
+    "medium": {"max_turns": 110, "timeout_s": 5400},   # 90 min
+    "hard":   {"max_turns": 150, "timeout_s": 7200},   # 120 min
+}
+EFFORT_MAX_TURNS_CEILING = 200
+EFFORT_TIMEOUT_CEILING_S = 7200  # 2h — a hard ceiling, not a target
+
+
+def _load_repos_policy():
+    """Best-effort load of policy/repos.yaml (or EA_REPOS_CONFIG's override,
+    the same env var jobs/_lib.sh's ea_policy_repos honours). Any problem —
+    missing file, bad YAML — yields {} so callers fail closed to the safe
+    (easy-only, baseline-effort) default rather than raising."""
+    path = os.environ.get("EA_REPOS_CONFIG") or os.path.join(
+        REPO_ROOT, "policy", "repos.yaml")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        doc = lm.parse_yaml(text)
+    except (OSError, lm.YamlError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _repo_entry(doc, repo):
+    """The repo's own block in repos.yaml's `repos:` list, or {} if the repo is
+    listed as a bare string, or None if it is not listed at all."""
+    for entry in (doc.get("repos") or []):
+        if isinstance(entry, dict) and (entry.get("name") or entry.get("repo")) == repo:
+            return entry
+        if isinstance(entry, str) and entry == repo:
+            return {}
+    return None
+
+
+def allowed_difficulties(repo):
+    """The set of difficulty:* values 50-implement may dequeue for `repo`
+    (DESIGN §9 v3). Fleet-wide default lives at `defaults.implement_difficulty`
+    in policy/repos.yaml; a repo entry's own `implement_difficulty:` REPLACES
+    (not merges with) the default, so a repo's widening is explicit and
+    visible in one place. Fails closed to {"easy"} on any missing/invalid
+    config — widening is only ever a positive, reviewed act."""
+    doc = _load_repos_policy()
+    defaults = doc.get("defaults") if isinstance(doc.get("defaults"), dict) else {}
+    raw = defaults.get("implement_difficulty", ["easy"])
+    entry = _repo_entry(doc, repo)
+    if isinstance(entry, dict) and "implement_difficulty" in entry:
+        raw = entry["implement_difficulty"]
+    if not isinstance(raw, list) or not raw:
+        return set(DEFAULT_ALLOWED_DIFFICULTY)
+    clean = {d for d in raw if isinstance(d, str) and d in DIFFICULTY}
+    return clean or set(DEFAULT_ALLOWED_DIFFICULTY)
+
+
+def effort_for(repo, difficulty):
+    """(max_turns, timeout_s) for the ACTOR container working `difficulty`,
+    from policy/repos.yaml's `implement_effort:` block (fleet default, then a
+    repo override), always clamped to the module ceiling. Returns the
+    unmodified DEFAULT_EFFORT (i.e. today's exact easy-only behaviour) when no
+    policy override is present."""
+    cfg = dict(DEFAULT_EFFORT.get(difficulty, DEFAULT_EFFORT["easy"]))
+    doc = _load_repos_policy()
+    defaults = doc.get("defaults") if isinstance(doc.get("defaults"), dict) else {}
+    block = defaults.get("implement_effort")
+    entry = _repo_entry(doc, repo)
+    if isinstance(entry, dict) and isinstance(entry.get("implement_effort"), dict):
+        block = entry["implement_effort"]   # a repo override REPLACES the default block
+    over = block.get(difficulty) if isinstance(block, dict) else None
+    if isinstance(over, dict):
+        try:
+            if "max_turns" in over:
+                cfg["max_turns"] = int(over["max_turns"])
+            if "timeout_s" in over:
+                cfg["timeout_s"] = int(over["timeout_s"])
+        except (TypeError, ValueError):
+            pass
+    max_turns = min(max(int(cfg["max_turns"]), 1), EFFORT_MAX_TURNS_CEILING)
+    timeout_s = min(max(int(cfg["timeout_s"]), 60), EFFORT_TIMEOUT_CEILING_S)
+    return max_turns, timeout_s
+
+
+def issue_difficulty(labels):
+    """The single difficulty:* label on an issue, or None (unlabelled /
+    ambiguous — treated as ineligible, never guessed)."""
+    found = None
+    for lb in labels:
+        if lb.startswith("difficulty:"):
+            d = lb[len("difficulty:"):]
+            if d in DIFFICULTY:
+                if found is not None and found != d:
+                    return None   # conflicting labels — fail closed, not our call
+                found = d
+    return found
 
 
 def die(msg, code=2):
@@ -344,8 +479,8 @@ def save_queue(state_dir, repo, order):
 
 # --- select -----------------------------------------------------------------
 
-def eligible(labels):
-    if L_DESIGNED not in labels or DIFF_EASY not in labels:
+def eligible(labels, allowed):
+    if L_DESIGNED not in labels or issue_difficulty(labels) not in allowed:
         return False
     for bad in (L_INPROGRESS, L_WAITING, L_STUCK, L_NEEDS_HUMAN):
         if bad in labels:
@@ -355,11 +490,12 @@ def eligible(labels):
 
 def cmd_select(args):
     tok = token()
+    allowed = allowed_difficulties(args.repo)
     issues = list_open_issues(args.repo, tok)
     fresh = []
     for it in issues:
         labels = label_set(it)
-        if eligible(labels):
+        if eligible(labels, allowed):
             fresh.append(int(it["number"]))
     fresh_set = set(fresh)
 
@@ -373,7 +509,8 @@ def cmd_select(args):
     save_queue(args.state_dir, args.repo, order)
 
     selected = order[:args.max] if args.max else order
-    json.dump({"selected": selected, "eligible": len(fresh)}, sys.stdout)
+    json.dump({"selected": selected, "eligible": len(fresh),
+               "allowed_difficulty": sorted(allowed)}, sys.stdout)
     sys.stdout.write("\n")
     return 0
 
@@ -426,7 +563,8 @@ def cmd_prepare(args):
     if not issue:
         return emit_prepare("skip", reason="issue_unreadable")
     labels = label_set(issue)
-    if not eligible(labels):
+    allowed = allowed_difficulties(args.repo)
+    if not eligible(labels, allowed):
         return emit_prepare("skip", reason="not_eligible")
     if open_pr_for_issue(args.repo, args.number, tok):
         return emit_prepare("skip", reason="pr_exists")     # already succeeded
@@ -434,9 +572,13 @@ def cmd_prepare(args):
     design = load_design_record(args.repo, args.number, tok, args.design_file)
     if not design:
         return emit_prepare("skip", reason="no_design_record")
-    if design["difficulty"] != "easy":
-        # design overrode difficulty away from easy — dequeue, not our lane.
-        return emit_prepare("skip", reason="design_not_easy")
+    if design["difficulty"] not in allowed:
+        # design's own difficulty field disagrees with the issue label, or the
+        # repo's allowed set narrowed since selection — dequeue, not our lane
+        # tonight (DESIGN §9 v3; the difficulty ramp is re-checked, not just
+        # trusted from select()).
+        return emit_prepare("skip", reason="design_difficulty_not_allowed",
+                            difficulty=design["difficulty"])
     if design_is_stale(args.repo, design, tok):
         # re-queue for a fresh design pass rather than implement a stale plan.
         gh_write("label.remove", args.repo, {"number": args.number, "label": L_DESIGNED},
@@ -490,10 +632,19 @@ def cmd_prepare(args):
                     job_id=args.job_id)[0] == 0:
         return emit_prepare("skip", reason="claim_failed")
 
+    # bounded, difficulty-scaled actor turns/timeout (DESIGN §9 v3). Easy stays
+    # bit-for-bit the existing EA_IMPL_ACTOR_TURNS/EA_IMPL_ACTOR_TIMEOUT knobs;
+    # medium/hard get policy-configurable, ceiling-clamped headroom. This never
+    # touches the diff cap or declared file set — those bound blast radius
+    # independent of how many turns the actor gets.
+    actor_max_turns, actor_timeout_s = effort_for(args.repo, design["difficulty"])
+
     return emit_prepare("proceed", branch=branch, base=design["base"],
                         attempt=attempt,
                         large_change_ok=(L_LARGE_OK in labels),
-                        difficulty=design["difficulty"])
+                        difficulty=design["difficulty"],
+                        actor_max_turns=actor_max_turns,
+                        actor_timeout_s=actor_timeout_s)
 
 
 # --- collect (reconcile one actor container's result) -----------------------
@@ -857,12 +1008,19 @@ def cmd_fail_attempt(args):
 # --- relabel on difficulty disagreement (NO attempt burned) -----------------
 
 def cmd_relabel_diff(args):
+    # DESIGN §9 v3 note: once the ramp allows medium (or hard) issues to be
+    # selected in the first place, the label CURRENTLY on the issue is no
+    # longer necessarily difficulty:easy — remove whichever difficulty label
+    # prepare actually saw (--from-difficulty, plumbed through by run.sh from
+    # its own prepare output), falling back to easy only for old callers.
     number = args.number
     new = "difficulty:%s" % args.difficulty if args.difficulty in ("medium", "hard") \
         else None
     if not new:
         die("relabel-diff needs --difficulty medium|hard", 2)
-    gh_write("label.remove", args.repo, {"number": number, "label": DIFF_EASY},
+    old = "difficulty:%s" % args.from_difficulty if args.from_difficulty in DIFFICULTY \
+        else DIFF_EASY
+    gh_write("label.remove", args.repo, {"number": number, "label": old},
              job_id=args.job_id)
     gh_write("label.add", args.repo, {"number": number, "labels": [new]},
              job_id=args.job_id)
@@ -986,6 +1144,7 @@ def main(argv):
     rl.add_argument("--repo", required=True)
     rl.add_argument("--number", type=int, required=True)
     rl.add_argument("--difficulty", required=True)
+    rl.add_argument("--from-difficulty", default="", dest="from_difficulty")
     rl.add_argument("--job-id", required=True)
     rl.set_defaults(fn=cmd_relabel_diff)
 

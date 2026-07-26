@@ -105,6 +105,16 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, [])
             return self._send(200, repo.get("issues", []))
 
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls", path)
+        if m:
+            repo = self._repo(*m.groups())
+            if not repo:
+                return self._send(404, {"message": "Not Found"})
+            page = int((query.get("page") or ["1"])[0])
+            if page > 1:
+                return self._send(200, [])
+            return self._send(200, repo.get("pulls", []))
+
         m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/issues/comments", path)
         if m:
             repo = self._repo(*m.groups())
@@ -199,6 +209,7 @@ class FakeGitHub:
              "contents": {"<path>": "<file text>"},
              "issues": [ <GitHub issue object>, ... ],
              "issue_comments": [ <GitHub comment object>, ... ],
+             "pulls": [ <GitHub pull object>, ... ],   # optional; GET .../pulls
          }}}
     """
 

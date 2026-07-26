@@ -33,6 +33,34 @@ defaults:
   difficulty_labels: canonical   # uses ea/difficulty:* as-is
   authz: codeowners              # codeowners | allowlist | both
 
+  # --- 50-implement's difficulty ramp (DESIGN §9 v3 "widen implement caps/
+  # difficulty") ---------------------------------------------------------
+  # POLICY-CONTROLLED, OPT-IN: which difficulty:* labels 50-implement may
+  # dequeue at all. Starts easy-only; widening is ALWAYS a reviewed edit to
+  # this file (fleet-wide here, or per-repo by adding the same key inside a
+  # `repos:` entry below — a per-repo key REPLACES this default, it does not
+  # merge with it). implement.py fails closed to [easy] on any missing/bad
+  # value, so a broken edit narrows the fleet rather than silently widening
+  # it. Widening this list NEVER widens the blast radius of any one PR: the
+  # 400-line diff cap and the declared-file-set push guard (bin-host/
+  # finish-job) apply identically regardless of difficulty.
+  #   Month 1 (today):     implement_difficulty: [easy]
+  #   Once calibrated:     implement_difficulty: [easy, medium]
+  #   Fully ramped:        implement_difficulty: [easy, medium, hard]
+  implement_difficulty: [easy]
+
+  # Per-difficulty ACTOR --max-turns / timeout headroom (DESIGN §7.2 / §9 v3).
+  # "easy" is deliberately absent here: its baseline is the existing
+  # EA_IMPL_ACTOR_TURNS / EA_IMPL_ACTOR_TIMEOUT host knobs (jobs/50-implement/
+  # run.sh), unchanged by this ramp. medium/hard get a documented, BOUNDED
+  # extra budget — implement.py.effort_for() clamps whatever is written here
+  # to a hard ceiling (200 turns / 7200s), so a typo here can widen difficulty
+  # without ever unbounding a single container's spend. Uncomment/adjust only
+  # alongside widening implement_difficulty above.
+  # implement_effort:
+  #   medium: {max_turns: 110, timeout_s: 5400}   # 90 min
+  #   hard:   {max_turns: 150, timeout_s: 7200}   # 120 min
+
 repos:
   - name: EpiAware/EpiAware.jl
     lang: julia

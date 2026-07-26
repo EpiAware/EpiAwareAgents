@@ -1,0 +1,38 @@
+# deploy/egress/unstick.txt — v3 egress allowlist for the `unstick` job-kind
+# (40-unstick, mid tier; also borrowed by 60-escalate's re-dispatch actor,
+# DESIGN §5.10 comment in jobs/60-escalate/run.sh). DESIGN §4.4, §9 v3;
+# containers/proxy-addon.py.
+#
+# Format: one rule per line, "<host> <path-prefix>". A path-prefix of "/"
+# allows every path on that host. Blank lines and "#" comments are ignored.
+# Safe placeholders only (CLAUDE.md hard rule 6 / DESIGN §4.2).
+#
+# unstick fixes CI/review-comment failures on the bot's OWN PRs (never
+# external PRs by default, DESIGN §4.8), which means running the same
+# build/test tooling implement does — so it needs the same registry hosts.
+# (The further-restricted "external PR, no GitHub token, registry-only
+# egress" variant in DESIGN §4.8 is a v3 selector-side restriction on TOP of
+# this file — it removes the GH token from the env-file, it does not need a
+# different allowlist file, since registry-only is a SUBSET of this one.)
+#
+# NOTE regardless of this file: containers/proxy-addon.py hard-blocks the
+# user-content host list (*.github.io, raw.githubusercontent.com,
+# gist.githubusercontent.com, objects.githubusercontent.com) UNCONDITIONALLY,
+# for every job-kind.
+
+# Claude Code API calls (the model call itself).
+api.anthropic.com /
+
+# GitHub REST/GraphQL API.
+api.github.com /
+
+# Archive downloads (fixed core host, DESIGN §4.4).
+codeload.github.com /
+
+# --- per-job-kind registry hosts (DESIGN §4.4) ------------------------------
+# Julia General registry + package server.
+pkg.julialang.org /
+
+# CRAN mirrors (see implement.txt for why both are listed).
+cran.r-project.org /
+cloud.r-project.org /

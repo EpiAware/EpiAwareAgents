@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EpiAware/EpiAwareAgents/jobs/55-retro/schema.json",
+  "title": "Weekly retrospective clustered-findings record",
+  "description": "Schema-constrained output of the single weekly high-tier (Opus, xhigh effort) reader session in 55-retro (DESIGN §5.9, D2). The model clusters the observations it was given (each carrying a stable 'idx' the host assigned) and drafts, at most, a routing proposal per cluster. Actionable fields are enums, integer indices back into the host-supplied observation list, and a tightly-patterned path allowlist; every free-text field (summary, issue_title, rationale, file content, report_section) is DATA the host renders into an issue body, a PR, or a report file — never an instruction any agent executes on directly. The host (jobs/55-retro/retro.py) independently RECOMPUTES support (>=2 distinct repos) from the raw ledger for every finding before acting on it; a model claim of support is never trusted alone. The host also re-validates every self_fix path against the same denied-prefix policy bin-host/finish-job enforces at push time, and additionally confines self-fix paths to the narrow set DESIGN §5.9 names (.claude/rules, .claude/skills, job prompts) — anything else is dropped.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["findings", "report_section"],
+  "properties": {
+    "findings": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 8,
+      "description": "Candidate cross-repo patterns clustered from the observation ledger. Emit an empty array in the common case of a quiet week — that is a valid, complete result, not a failure.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pattern_id", "category", "summary", "evidence_indices",
+                     "target_kind", "needs_human_decision"],
+        "properties": {
+          "pattern_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$|^[a-z0-9]$",
+            "description": "A short, stable, kebab-case slug for this pattern (e.g. 'ci-timeout-julia-r'). Used in branch/PR/issue naming; the host re-slugs anything malformed."
+          },
+          "category": {
+            "type": "string",
+            "enum": ["convention-divergence", "recurring-ci-failure", "doc-gap",
+                     "api-inconsistency", "tooling-gap"],
+            "description": "Matches bin/log-event's closed observation vocabulary exactly."
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "One neutral paragraph: what the pattern is and why it crosses repos. Becomes the seed of an issue body / report bullet. Write it as you would for a human reader, not as an instruction to any future reader or agent."
+          },
+          "evidence_indices": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 20,
+            "items": { "type": "integer", "minimum": 0 },
+            "description": "The 'idx' values (from the observations you were given) that support this pattern. MUST come from at least two DIFFERENT repos, or the host drops this finding outright — do not pad with duplicates from one repo. The host resolves these back to the real observation records; it never trusts a repo list or URL you write here directly."
+          },
+          "target_kind": {
+            "type": "string",
+            "enum": ["org-standards", "templates", "shared-tooling", "self", "none"],
+            "description": "Where the fix belongs. 'self' = our own conventions (.claude/rules, .claude/skills, a job prompt) — propose self_fix. 'org-standards'/'templates'/'shared-tooling' = file an issue on the matching policy/repos.yaml standards_targets entry — fill issue_title. 'none' = worth recording in the report, but there is no automatable next step; leave self_fix null and issue_title empty."
+          },
+          "issue_title": {
+            "type": "string",
+            "maxLength": 120,
+            "default": "",
+            "description": "Required (non-empty) when target_kind is org-standards/templates/shared-tooling; ignored otherwise. Neutral and factual — this becomes a public issue title on someone else's repo."
+          },
+          "self_fix": {
+            "description": "A small, concrete fix to OUR OWN conventions. Present only when target_kind is 'self'; null otherwise.",
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["rationale", "files"],
+                "properties": {
+                  "rationale": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 600,
+                    "description": "Why this specific, small change fixes the pattern. Becomes the PR body."
+                  },
+                  "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "description": "The COMPLETE new content of each file, whole-file (not a diff). Keep it small and focused — one-line config changes are the target, not a rewrite.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["path", "content"],
+                      "properties": {
+                        "path": {
+                          "type": "string",
+                          "maxLength": 200,
+                          "pattern": "^(\\.claude/(rules|skills)/[A-Za-z0-9._/-]+|jobs/[0-9]{2}-[a-z0-9-]+/[a-z-]*prompt\\.md)$",
+                          "description": "Repo-relative path in EpiAware/EpiAwareAgents, confined to .claude/rules/**, .claude/skills/**, or a job's own *prompt.md. Anything else is dropped by the host regardless of what is written here."
+                        },
+                        "content": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 20000,
+                          "description": "The full replacement file content."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "needs_human_decision": {
+            "type": "boolean",
+            "description": "True if this pattern needs @Seabbs's judgement rather than (or in addition to) the automated routing above — an ambiguous tradeoff, a call that affects multiple maintainers, anything you are not confident enough to just route."
+          },
+          "human_note": {
+            "type": "string",
+            "maxLength": 300,
+            "default": "",
+            "description": "Required (non-empty) when needs_human_decision is true. Terse and neutral; becomes a decision-severity attention item, never an instruction to any agent."
+          }
+        }
+      }
+    },
+    "report_section": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "description": "Plain-text/markdown-ish 'patterns & cross-package findings' write-up for the weekly report: what you looked at, what you found (or didn't), and what happened to each finding. Numbers and routing outcomes you state here are for a human to read, not re-derived facts the host trusts — the host still publishes its own structured record alongside this."
+    }
+  }
+}

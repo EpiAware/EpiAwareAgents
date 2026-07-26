@@ -59,13 +59,18 @@ REACTIONS = {"+1", "-1", "laugh", "confused", "heart", "hooray", "rocket", "eyes
 # verbs explicitly refused — named so refusals are precise and auditable, even
 # where they also fall under the fail-closed default.
 DENY_VERBS = {
-    "issue.close", "issue.open", "issue.lock", "issue.unlock",
+    "issue.close", "issue.lock", "issue.unlock",
     "comment.delete", "pr.merge", "pr.close", "pr.enable_auto_merge",
     "pr.disable_auto_merge", "pr.approve", "review.approve", "review.submit",
 }
 ALLOW_VERBS = {
     "label.add", "label.remove", "comment.create", "comment.edit",
     "reaction.add", "pr.open", "pr.update",
+    # issue.open is allowed (creating a NEW issue is benign, revertible, and
+    # human-visible — unlike close/lock which stay denied). It is capped hard
+    # (per_night issues_opened) so it can't spam; the weekly retro (§5.9) is its
+    # only caller and mints tokens only for policy/repos.yaml standards_targets.
+    "issue.open",
 }
 
 # built-in human-facing labels allowed alongside the whole ea:* namespace
@@ -77,7 +82,8 @@ DEFAULT_HUMAN_LABELS = {
 # built-in caps mirror DESIGN §4.6 exactly; policy/caps.yaml overrides them.
 DEFAULT_CAPS = {
     "per_night": {"prs_opened": 4, "issues_commented": 20,
-                  "labels_applied": 100, "issue_state_changes": 0},
+                  "labels_applied": 100, "issue_state_changes": 0,
+                  "issues_opened": 2},
     "per_repo_per_night": {"prs_opened": 2},
     "per_job": {"comments": 5, "api_writes": 50, "wallclock_minutes": 45},
     "mentions": {"jobs_per_day": 10, "per_requester_per_day": 3},
@@ -342,6 +348,20 @@ def plan_verb(verb, payload, ctx, caps, allowlist):
         return {"charges": charges,
                 "action": ("PATCH", "/repos/%s/%s/issues/comments/%s" % (owner, name, payload["comment_id"]),
                            {"body": body})}
+
+    if verb == "issue.open":
+        require(payload, "title", "body")
+        title = str(payload["title"])[:250]
+        body = redact_body(str(payload["body"]))
+        labels = payload.get("labels") or []
+        for lb in labels:
+            validate_label(lb, allowlist)
+        charges.append(("night", "issues_opened", 1))
+        action_body = {"title": title, "body": body}
+        if labels:
+            action_body["labels"] = labels
+        return {"charges": charges,
+                "action": ("POST", "/repos/%s/%s/issues" % (owner, name), action_body)}
 
     if verb == "reaction.add":
         if payload.get("content") not in REACTIONS:

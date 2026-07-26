@@ -38,6 +38,7 @@ COUNT_EVENTS = {
 }
 ACTION_EVENTS = {
     "pr_ready": "pr_ready", "pr_opened": "pr_opened", "pr_merged": "pr_merged",
+    "pr_updated": "pr_updated", "comment_posted": "comment_posted",
     "design_posted": "design_posted", "ci_fixed": "ci_fixed",
 }
 

@@ -101,14 +101,38 @@ per day (the rest queue with a status comment).
 
 ## What the bot will do
 
-- Triage new issues (difficulty labels; flag design-wanted for code-owner asks).
-- Post a **design record** (a structured note) on issues marked for design.
-- Implement **small, already-designed** changes and open a **draft PR only after
-  its own internal review passes** — then flip it ready for a human to review.
-- Unstick its own (and `@Seabbs`'s) PRs with failing CI or merge conflicts, and
-  any PR a code owner labels `ea:unstick`.
-- Weekly dependency-bump PRs (`ea:deps`).
-- Respond to authorized mentions within the limits above.
+**Issues and design:**
+- Triage new issues (apply `difficulty:easy|medium|hard` labels; flag
+  `code-owner-review` or `ea:design-wanted` for issues needing design).
+- Post structured **design records** (schema-constrained JSON + summary comment)
+  on issues marked for design, confirming or overriding difficulty.
+
+**Implementation:**
+- Implement **small, already-designed changes** (`ea:designed ∧ difficulty:easy`);
+  runs tests, submits for internal review, fixes issues, then opens a **draft PR
+  only after its own internal review passes** — then marks it ready for a human
+  to review.
+
+**PR help:**
+- Unstick its own and `@Seabbs`'s PRs with failing CI, merge conflicts, or
+  unaddressed review feedback (>48h old, no recent edits). Also unsticks any PR
+  a code owner explicitly labels **`ea:unstick`** — use this label to ask the
+  bot to fix a PR you own.
+- When reviewing, never rebuts a reviewer — fixes issues and posts one neutral
+  summary; disagreement is flagged privately to `@Seabbs`.
+
+**Maintenance:**
+- Weekly dependency-bump PRs per repo (e.g., `Manifest.toml` or CompatHelper
+  wrangling), labelled `ea:deps`.
+- Weekly cross-package retrospective: clusters patterns seen in multiple repos,
+  files issues on shared tooling/standards repos with evidence, suggests
+  conventions fixes as PRs.
+- Escalates stuck items (with persistent failures, merge conflicts that recur)
+  by diagnosing and re-dispatching more focused attempts.
+
+**Mentions:**
+- Respond to authorized `@epiaware-agent` mentions within the limits above
+  (cap on jobs/day, per-requester/day, substantive requests/day).
 
 Everything it produces ends at a **pull request a human merges**.
 

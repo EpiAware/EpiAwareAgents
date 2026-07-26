@@ -149,7 +149,15 @@ def normalize_relpath(path):
     if lsegs[-1] == "codeowners":
         raise Refuse("CODEOWNERS denied: %r" % path)
     if ".claude" in lsegs:
-        raise Refuse("target .claude/ denied: %r" % path)
+        # Deny only the ENFORCEMENT PROFILE (hard rule 2 = workflows / CI trust /
+        # a role's .claude profile), matching .claude/hooks/guard-write.py. The
+        # convention files .claude/rules/** and .claude/skills/** stay writable —
+        # they are the legitimate target of the weekly retro's self-fix PRs
+        # (DESIGN §5.9), which are human-reviewed and human-merged like any other.
+        _i = lsegs.index(".claude")
+        _nxt = lsegs[_i + 1] if _i + 1 < len(lsegs) else ""
+        if _nxt in ("settings.json", "settings.local.json", "hooks", "agents"):
+            raise Refuse(".claude enforcement profile denied: %r" % path)
     if ".git" in lsegs:
         raise Refuse(".git path denied: %r" % path)
     return norm
@@ -437,7 +445,12 @@ def main(argv):
         # apply validated content onto the clone (plain file writes; never
         # `git apply` of an attacker patch), then commit as the bot and push.
         try:
-            git(["checkout", "-q", "-b", branch], cwd=clone_root)
+            # -B (create-or-reset), not -b: when branch == base (unstick/escalate
+            # push onto the PR's OWN head branch), the branch already exists in
+            # the fresh `--branch base` clone and `-b` aborts. -B stays on it and
+            # commits on top; for a new branch it behaves like -b. Same clone,
+            # same validation, same forced-fast-forward push. (BLOCKER-2)
+            git(["checkout", "-q", "-B", branch], cwd=clone_root)
             add_paths = []
             for op, rel, entry in norm_entries:
                 full = os.path.join(clone_root, rel)

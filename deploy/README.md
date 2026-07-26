@@ -64,9 +64,10 @@ The `mentions` job needs two schedules (daytime `/15` + overnight hourly). Give
 each its own drop-in file under the same instance's `.timer.d/` directory —
 systemd unions multiple `OnCalendar=` lines.
 
-**v1 vs v2:** only enable the v1 rows for the read-mostly build (DESIGN §9). The
-v2 rows are listed here so the mapping is complete; leave their timers disabled
-until the PR loop ships.
+**Build phases:** the v1 rows (sync, triage, mentions, budget, report, doctor)
+are always active. The v2 rows (design, implement, unstick, escalate, deps, retro
+at their scheduled times) are now built and wired (DESIGN §9). Enable them by
+installing their jittered drop-ins (§3 below) when ready to activate.
 
 ## 3. Generate the host-local, jittered drop-ins (NOT committed)
 

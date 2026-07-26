@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EpiAware/EpiAwareAgents/jobs/40-unstick/schema.json",
+  "title": "Unstick actor output record",
+  "description": "Structured .ea-output.json for the (only) actor container of 40-unstick (DESIGN §5.6). The ONLY actionable fields are proceed/disagreement/test_status; every free-text field (summary, notes) is DATA read by a human in the report, never posted back to GitHub verbatim (CLAUDE.md no-debate rule) — jobs/40-unstick/unstick.py composes the actual outbound comment text itself from a fixed template. The authoritative changed-files list is the harness git-status in .ea-result.json, NOT the model's word here; the host reconciles it against the PR's own file set (unstick.py's declared-files, fetched from the GitHub API, never the model's claim).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "proceed": {
+      "type": "boolean",
+      "description": "false when the actor will not / cannot fix this — e.g. the fix needs a file outside declared_files, or (for ci_failure/merge_conflict) it is not safely fixable. The host raises a decision item and burns NO attempt. Defaults to true if omitted."
+    },
+    "disagreement": {
+      "type": "boolean",
+      "description": "problem_kind=stale_review ONLY: true when the actor declines the reviewer's request on the merits. No-debate rule (CLAUDE.md, DESIGN §5.6): this NEVER produces an outbound comment — the host posts nothing and raises a severity=decision attention item instead. Never set for ci_failure/merge_conflict."
+    },
+    "test_status": {
+      "type": "string",
+      "enum": ["passed", "failed", "not_run"],
+      "description": "Result of running the package's own test suite against the (possibly fixed) working tree."
+    },
+    "test_command": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "The test/check command run (data; for the report only)."
+    },
+    "commit_message": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "A one-line, imperative commit subject for the fix commit. Data; the host sanitises it and may override."
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "One neutral paragraph on what was found/changed, or (disagreement) why the actor declined. Read by a human via the report; the host NEVER renders this on the PR thread itself."
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 1000,
+      "description": "Optional extra context for the human. DATA only, never posted."
+    }
+  }
+}

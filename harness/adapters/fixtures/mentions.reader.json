@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "status": "ok",
+  "summary": "Classified an authorized mention as a design request.",
+  "artifacts": [],
+  "changed_files": [],
+  "events": [],
+  "_output": {
+    "request_type": "design_request",
+    "needs_human": false,
+    "suggested_labels": ["ea:design-wanted"],
+    "summary": "The requester asked for a design pass on the smoothing-window issue."
+  },
+  "usage": {
+    "tier": "mid",
+    "model": "mock",
+    "auth_mode": "subscription",
+    "input_tokens": 6100,
+    "output_tokens": 160,
+    "cache_read_tokens": 0,
+    "num_turns": 4,
+    "duration_s": 9.8,
+    "api_equiv_usd": 0.02,
+    "is_error": false,
+    "session_id": "mock-mention-reader"
+  }
+}

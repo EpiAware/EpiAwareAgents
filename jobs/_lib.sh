@@ -184,3 +184,32 @@ EA_FOOTER='epiaware-agent is EpiAware'"'"'s automated maintainer — problems? m
 # (low disk); other jobs may honour it (DESIGN §5.2). Best-effort advisory.
 EA_HALT_MARKER="${EA_HALT_MARKER:-$EA_STATE/night-halt}"
 ea_night_halted() { [ -f "$EA_HALT_MARKER" ]; }
+
+# --- circuit breaker (DESIGN §7.4) -----------------------------------------
+# scripts/budget.sh (05:45) writes $EA_STATE/budget.json with a stable `level`
+# (green|amber|red) and an `actions` block. Spend-y jobs consult it before
+# working. FAIL SAFE: a missing/unreadable/garbled file yields empty (the caller
+# treats that as "no restriction") — the breaker only ever REDUCES spend and its
+# own absence must never halt the fleet.
+EA_BUDGET_JSON="${EA_BUDGET_JSON:-$EA_STATE/budget.json}"
+ea_breaker_action() {
+  # $1 = action key (implementation_paused | design_max_per_night | ...).
+  # Prints the value ("true"/"false"/number/string) or empty; never fails.
+  [ -f "$EA_BUDGET_JSON" ] || { printf ''; return 0; }
+  python3 - "$EA_BUDGET_JSON" "$1" 2>/dev/null <<'PY' || printf ''
+import json, sys
+try:
+    v = (json.load(open(sys.argv[1])).get("actions") or {}).get(sys.argv[2])
+    if isinstance(v, bool):
+        sys.stdout.write("true" if v else "false")
+    elif v is not None:
+        sys.stdout.write(str(v))
+except Exception:
+    pass
+PY
+}
+
+# Shared review-debt gate (integration-review MINOR-3): 50-implement's dequeue
+# gate and 20-design's backlog coupling must not drift. Both read this one knob;
+# a per-job override still wins if set.
+EA_REVIEW_DEBT_GATE="${EA_REVIEW_DEBT_GATE:-3}"

@@ -1,0 +1,26 @@
+{# period_nothing.html.j2 — the deterministic "nothing needs you" period card
+   (DESIGN §6.1's daily template "Nothing new needs you today" extended to
+   rollups, §6.5 v3). Included by period.html.j2 whenever a rollup's own
+   `is_empty` flag is set — no attention raised, no notable actions, and every
+   count at zero (or, distinctly, no daily coverage at all for the period —
+   site/rollup.py tells the two cases apart via `days_covered`). This is the
+   highest-value thing a quiet period page can show, same reasoning as the
+   daily index's "Nothing new needs you today." All record text below is
+   autoescaped data, never markup. #}
+<section class="narrative">
+  <p class="headline nothing">{{ record.narrative.headline }}</p>
+  {% if record.days_covered == 0 %}
+  <p class="note">
+    No daily reports were rolled up for this {{ period_noun }} — check the
+    dead-man's switch (DESIGN §6.4) if that's unexpected rather than a genuine
+    quiet spell.
+  </p>
+  {% else %}
+  <p class="note">
+    All routine: {{ record.usage.sessions }} session{{ '' if record.usage.sessions == 1 else 's' }},
+    ${{ '%.2f' % record.usage.api_equiv_usd }} API-equivalent,
+    {{ record.usage.limit_errors }} limit error{{ '' if record.usage.limit_errors == 1 else 's' }},
+    nothing open needing you at period end.
+  </p>
+  {% endif %}
+</section>

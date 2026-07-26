@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# apply-changeset — CONTAINER-SIDE helper for 50-implement (DESIGN §5.7).
+#
+# This runs INSIDE a disposable job container, never on the host. It materialises
+# the `proposed_changes` bundle carried in the container's task file
+# (/workspace/.ea-task.json) into the working checkout, so that:
+#   * the fresh-context REVIEWER container can run the package tests against the
+#     actor's proposed change (the reviewer clones fresh and would otherwise see
+#     an unchanged tree), and
+#   * a FIX actor container starts from the previous attempt's tree before
+#     addressing the reviewer's findings.
+#
+# It writes ONLY inside the workspace, refuses absolute / '..' / .git /
+# .github/workflows / .claude / CODEOWNERS paths (belt-and-braces with the
+# host-side push guard, which is the real gate), and makes no network call and no
+# GitHub effect. It is deliberately dumb: it applies a host-vetted bundle so the
+# model does not have to hand-transcribe file contents. All the real security
+# boundaries (finish-job byte-level guard, gh-write, the declared file set) are
+# enforced later on the HOST — nothing here can push or mutate GitHub.
+#
+# Usage (from the repo checkout root, i.e. /workspace):
+#   apply-changeset [--task /workspace/.ea-task.json] [--root .]
+# Exit: 0 applied (prints a one-line summary), 2 usage / bad bundle.
+
+import argparse
+import json
+import os
+import sys
+
+DENIED_TOP2 = (".github", "workflows")
+
+
+def die(msg, code=2):
+    sys.stderr.write("apply-changeset: %s\n" % msg)
+    sys.exit(code)
+
+
+def safe_relpath(path, root):
+    if not isinstance(path, str) or not path or path.startswith("/") or "\x00" in path:
+        die("unsafe path in bundle: %r" % path)
+    norm = os.path.normpath(path)
+    segs = norm.split("/")
+    lsegs = [s.lower() for s in segs]
+    if norm.startswith("..") or ".." in segs or norm == ".":
+        die("path escapes checkout: %r" % path)
+    if lsegs[:2] == list(DENIED_TOP2) or lsegs[-1] == "codeowners" \
+            or ".claude" in lsegs or ".git" in lsegs:
+        die("refusing denied path: %r" % path)
+    full = os.path.realpath(os.path.join(root, norm))
+    real_root = os.path.realpath(root)
+    if full != real_root and not full.startswith(real_root + os.sep):
+        die("path resolves outside checkout: %r" % path)
+    return norm, full
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="apply-changeset")
+    ap.add_argument("--task", default=os.environ.get("EA_TASK_FILE", "/workspace/.ea-task.json"))
+    ap.add_argument("--root", default=".")
+    args = ap.parse_args(argv)
+
+    try:
+        with open(args.task, encoding="utf-8") as fh:
+            task = json.load(fh)
+    except (OSError, ValueError) as e:
+        die("cannot read task file %s: %s" % (args.task, e))
+
+    changes = task.get("proposed_changes")
+    if changes is None:
+        sys.stdout.write("apply-changeset: no proposed_changes (nothing to apply)\n")
+        return 0
+    if not isinstance(changes, list):
+        die("proposed_changes must be a list")
+
+    root = os.path.realpath(args.root)
+    wrote = deleted = 0
+    for entry in changes:
+        if not isinstance(entry, dict):
+            die("each proposed_changes entry must be an object")
+        rel, full = safe_relpath(entry.get("path"), root)
+        op = entry.get("op", "upsert")
+        if op == "delete":
+            if os.path.lexists(full) and not os.path.islink(full):
+                os.remove(full)
+                deleted += 1
+            continue
+        if op != "upsert":
+            die("op must be upsert|delete, got %r" % op)
+        content = entry.get("content")
+        if not isinstance(content, str):
+            die("upsert entry %r needs a string 'content'" % rel)
+        parent = os.path.dirname(full)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        if os.path.islink(full):
+            os.remove(full)
+        with open(full, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        wrote += 1
+
+    sys.stdout.write("apply-changeset: wrote %d file(s), deleted %d\n" % (wrote, deleted))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -21,10 +21,12 @@
 #   per_job            — one container / work unit.
 #   mentions           — per calendar day, the mention pipeline (DESIGN §5.4).
 
-# Fleet-wide, per night. issue_state_changes is pinned at 0: the state verbs
-# (close/lock/open) are already DENIED outright by gh-write, and this 0 is the
-# belt-and-braces cap so a bug can never open the door (DESIGN §4.6).
-per_night: {prs_opened: 4, issues_commented: 20, labels_applied: 100, issue_state_changes: 0}
+# Fleet-wide, per night. issue_state_changes is pinned at 0: the close/lock
+# state verbs are DENIED outright by gh-write, and this 0 is the belt-and-braces
+# cap so a bug can never open that door. issues_opened caps NEW-issue creation
+# (the weekly retro's cross-package pattern issues, §5.9) — a low, hard ceiling
+# so pattern-mining can never spam a shared repo (DESIGN §4.6, §5.9, P27).
+per_night: {prs_opened: 4, issues_commented: 20, labels_applied: 100, issue_state_changes: 0, issues_opened: 2}
 
 # Per repo, per night. Stops the whole PR budget landing on one package.
 per_repo_per_night: {prs_opened: 2}

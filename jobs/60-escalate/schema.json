@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EpiAware/EpiAwareAgents/jobs/60-escalate/schema.json",
+  "title": "Escalate container output (diagnosis plan | re-dispatch actor result)",
+  "description": "Structured .ea-output.json for BOTH containers of 60-escalate (DESIGN §5.10, D5): the high-tier DIAGNOSIS pass (role=diagnosis) that picks the problem and writes a better-scoped brief, and the cheaper re-dispatched Sonnet ACTOR (role=actor) that applies the fix. They share this dir, so run-job passes this one schema to each role; each fills its own subset and `role` disambiguates. Only ENUMS/BOOLS and PATHS are actionable; every free-text field (root_cause, fix_brief, summary, notes, needs_human_reason, prompt_improvement) is DATA — it seeds the re-dispatch brief and the human report, but jobs/60-escalate/escalate.py composes any outbound GitHub comment itself from a fixed neutral template (CLAUDE.md no-debate / no-accusation). The authoritative changed-files list is the harness git-status in .ea-result.json, NOT the model's word; the host reconciles it against the item's declared file set. scoped_files is INTERSECTED with that declared set host-side — a path outside it is dropped, never trusted. Persistent prompt/config improvements are NEVER self-applied: prompt_improvement is surfaced for a human-merged PR only (DESIGN §5.10).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["role"],
+  "properties": {
+    "role": {
+      "type": "string",
+      "enum": ["diagnosis", "actor"],
+      "description": "Which stage produced this record."
+    },
+
+    "proceed": {
+      "type": "boolean",
+      "description": "DIAGNOSIS: true when a scoped Sonnet re-dispatch can plausibly resolve this by editing ONLY the item's declared files; false routes the item to the terminal ea:needs-human state and spawns no Sonnet. ACTOR: false when the fix cannot be completed inside declared_files — the host hands the item to a human and burns the item's one escalation cycle. Defaults to true if omitted."
+    },
+
+    "problem_kind": {
+      "type": "string",
+      "enum": ["ci_failure", "merge_conflict", "stale_review", "implementation_gap", "other"],
+      "description": "DIAGNOSIS: classification of the root problem (hint/data). Seeds the host's neutral outbound phrasing; not a security decision."
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["low", "medium", "high"],
+      "description": "DIAGNOSIS: the model's confidence the re-dispatch will succeed. Data for the report/tuning; the host does not gate on it."
+    },
+    "root_cause": {
+      "type": "string",
+      "maxLength": 1200,
+      "description": "DIAGNOSIS: one-paragraph, checkout-grounded diagnosis of WHY this item is stuck. DATA: seeds the re-dispatch brief and the human report; NEVER posted verbatim."
+    },
+    "fix_brief": {
+      "type": "string",
+      "maxLength": 1500,
+      "description": "DIAGNOSIS: the better-scoped instruction for the cheaper Sonnet actor (the point of escalation). DATA: the host sanitises it and enfolds it as untrusted content in the re-dispatch task."
+    },
+    "scoped_files": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 300 },
+      "maxItems": 40,
+      "description": "DIAGNOSIS: the subset of the item's declared files the fix should touch. The host INTERSECTS this with the authoritative declared set; paths outside it are dropped. Empty / fully dropped -> host falls back to the full declared set."
+    },
+    "needs_human_reason": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "DIAGNOSIS: present when proceed=false — terse, neutral reason a person must take this over. DATA for the attention item / report; the host composes the actual neutral text."
+    },
+    "prompt_improvement": {
+      "type": "string",
+      "maxLength": 800,
+      "description": "DIAGNOSIS, OPTIONAL: a systemic prompt/config gap the stuck item revealed. NEVER self-applied (DESIGN §5.10 — persistent changes are human-merged PRs only); surfaced verbatim in the human report as a suggestion. DATA only."
+    },
+
+    "disagreement": {
+      "type": "boolean",
+      "description": "ACTOR, problem_kind=stale_review ONLY: true when the actor declines the reviewer's request on the merits. No-debate rule (CLAUDE.md, DESIGN §5.6): NEVER produces an outbound comment — the host posts nothing and hands the item to a human. Never set for other problem kinds."
+    },
+    "test_status": {
+      "type": "string",
+      "enum": ["passed", "failed", "not_run"],
+      "description": "ACTOR: result of running the package's own test suite against the (possibly fixed) working tree."
+    },
+    "test_command": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "ACTOR: the test/check command run (data; for the report only)."
+    },
+    "commit_message": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "ACTOR: a one-line, imperative commit subject for the fix commit. Data; the host sanitises it and may override."
+    },
+
+    "summary": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "One neutral paragraph on what was found / changed (DIAGNOSIS or ACTOR). DATA: read by a human via the report; the host NEVER renders this on GitHub itself."
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 1200,
+      "description": "Optional extra context for the human report. DATA only, never posted."
+    }
+  }
+}

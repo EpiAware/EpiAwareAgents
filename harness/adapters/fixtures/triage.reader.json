@@ -4,12 +4,13 @@
   "summary": "Triaged 2 open issues; applied difficulty labels. Silent, no comments.",
   "artifacts": [],
   "changed_files": [],
-  "events": [
-    { "type": "issue_triaged", "repo": "EpiAware/EpiNow2", "number": 811 },
-    { "type": "label_applied", "repo": "EpiAware/EpiNow2", "number": 811, "label": "difficulty:easy" },
-    { "type": "issue_triaged", "repo": "EpiAware/EpiNow2", "number": 812 },
-    { "type": "label_applied", "repo": "EpiAware/EpiNow2", "number": 812, "label": "difficulty:medium" }
-  ],
+  "events": [],
+  "_output": {
+    "decisions": [
+      { "number": 811, "difficulty": "easy", "rationale": "Small, well-scoped doc fix." },
+      { "number": 812, "difficulty": "medium", "design_wanted": true, "rationale": "Touches estimator internals." }
+    ]
+  },
   "usage": {
     "tier": "low",
     "model": "mock",

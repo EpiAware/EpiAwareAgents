@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EpiAware/EpiAwareAgents/jobs/45-deps/schema.json",
+  "title": "Deps actor output record",
+  "description": "Structured .ea-output.json for the 45-deps actor container (DESIGN §5.8): the weekly dependency-bump result. Only ENUMS are actionable; every free-text field (summary, notes) is DATA the host re-envelopes, never an instruction. The authoritative changed-files list is the harness git-status in .ea-result.json, NOT the model's word here; the host (jobs/45-deps/deps.py) reconciles and re-validates everything against the fleet-mode declared file set (Project.toml/Manifest.toml for julia, DESCRIPTION/renv.lock for r) before finish-job ever sees it. This schema is advisory shaping only.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "role": {
+      "type": "string",
+      "enum": ["actor"],
+      "description": "Which stage produced this record."
+    },
+    "test_status": {
+      "type": "string",
+      "enum": ["passed", "failed", "not_run"],
+      "description": "Result of running the package's own test suite locally in the container, after the bump."
+    },
+    "test_command": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "The test/check command run (data; for the report only)."
+    },
+    "commit_message": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "A one-line, imperative commit subject. Data; the host sanitises it and may override."
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "One neutral paragraph describing what was bumped. DATA, rendered nowhere as instruction."
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 1000,
+      "description": "Optional extra context for the human reviewer. DATA only."
+    }
+  }
+}

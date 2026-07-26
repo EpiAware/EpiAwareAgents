@@ -1,0 +1,36 @@
+# policy/models.yaml — tier → model id.
+#
+# THE ONLY place in the whole repo where a concrete model id appears
+# (DESIGN §7.1, §8; CLAUDE.md "Tier and role vocabulary"). Job scripts,
+# prompts, selectors and agents speak only of tiers (low|mid|high). The
+# claude-code adapter (harness/adapters/claude-code) dereferences a tier to the
+# id below and passes it as `--model`; nothing else reads these values.
+#
+# Shape: a FLAT `tier: id` mapping. The adapter's tolerant scanner also accepts
+# a nested `tier:\n  id: <id>` form, but flat is canonical — keep it flat.
+#
+# Ids and the tier→role assignment are transcribed from the dated snapshot in
+# docs/reference/claude-code-recommendations.md §7. RE-VERIFY them at every
+# monthly image rebuild (the CLI + model lineup are a moving dependency,
+# DESIGN §7.4 / realism 1.5); a drifted id here silently mis-tiers the fleet.
+
+# high — the top working tier. Design pass (default, D5), weekly retro (v2),
+#        nightly escalation (v2). Opus, not Fable: Fable's cost is not earned by
+#        any job here (snapshot §7 "not needed (cost)").
+high: "claude-opus-5"
+
+# mid — the everyday tier. Implementation, internal review, unstick, deps,
+#       substantive mentions, and easy-difficulty designs.
+mid: "claude-sonnet-5"
+
+# low — the cheap tier. Triage, the single daily narrative call, and
+#       label/comment-only mention jobs.
+low: "claude-haiku-4-5-20251001"
+
+# Notes (not tiers — the adapter only ever looks up high|mid|low):
+#   * Effort (`--effort`) is a separate axis set per job in DESIGN §7.1 and
+#     passed via EA_EFFORT, not encoded here.
+#   * A metered-API fallback (EA_AUTH_MODE=api) uses the SAME ids against a
+#     Console key (DESIGN §7.4); the id does not change with auth mode.
+#   * If the CLI is ever swapped for the Agent SDK, these ids still live here
+#     and only the adapter that reads them changes (DESIGN §8).

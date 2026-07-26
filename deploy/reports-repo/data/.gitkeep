@@ -1,0 +1,8 @@
+# Keeps data/ tracked in the empty template. The live pipeline writes real
+# records here in the private EpiAwareAgentReports repo:
+#   daily/<year>/<date>.json          (jobs/70-report/aggregate.py, the daily contract)
+#   attention/open.json               (the "needs you" store; attention/resolved/<year>.json archive)
+#   observations/<year>.jsonl         (cross-package observation ledger, DESIGN §5.9)
+#   control/snooze.json               (vacation toggle; freezes nights_open accrual)
+# The only checked-in record in this template is daily/2026/2026-07-26.example.json,
+# a schema-valid sample so `site/build.py --validate` and a demo build both work.

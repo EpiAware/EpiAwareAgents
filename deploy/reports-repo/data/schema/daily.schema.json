@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EpiAware/EpiAwareAgentReports/data/schema/daily.schema.json",
+  "title": "Daily report record",
+  "description": "The daily contract (DESIGN §6.3). Deterministically produced by jobs/70-report/aggregate.py in the PUBLIC EpiAwareAgents repo; the single low-tier narrative call only fills narrative.headline/bullets on top of these facts. NEVER contains tokens, issue-body text, or host paths — only counts, templated one-liners, and org-public github.com/EpiAware URLs (DESIGN §6.5). This schema IS the contract: site/build.py validates every record against it and fails the build on any violation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "date",
+    "generated_at",
+    "fallback_narrative",
+    "narrative",
+    "jobs",
+    "counts",
+    "actions",
+    "attention_delta",
+    "authorized_principals",
+    "usage",
+    "security_events"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 3,
+      "description": "Contract version. A new major shape ships a new schema; records self-describe their version."
+    },
+    "date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "description": "The London-local day this record covers (YYYY-MM-DD)."
+    },
+    "generated_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC instant the record was written (used by the dead-man's switch)."
+    },
+    "fallback_narrative": {
+      "type": "boolean",
+      "description": "true when the Haiku narrative call failed and an auto-generated headline was substituted (DESIGN §6.1)."
+    },
+    "narrative": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["headline", "bullets"],
+      "properties": {
+        "headline": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "The single most useful thing a maintainer should know today. May be empty in an un-narrated aggregate before the narrative call runs."
+        },
+        "bullets": {
+          "type": "array",
+          "maxItems": 6,
+          "items": { "type": "string", "maxLength": 200 }
+        }
+      }
+    },
+    "jobs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["job", "runs", "ok", "fail", "stuck", "wallclock_s", "model"],
+        "properties": {
+          "job": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+          "runs": { "type": "integer", "minimum": 0 },
+          "ok": { "type": "integer", "minimum": 0 },
+          "fail": { "type": "integer", "minimum": 0 },
+          "stuck": { "type": "integer", "minimum": 0 },
+          "wallclock_s": { "type": "integer", "minimum": 0 },
+          "model": { "type": "string", "enum": ["low", "mid", "high"] }
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "issues_triaged",
+        "designs_posted",
+        "prs_opened",
+        "prs_ready",
+        "ci_fixed",
+        "mentions_handled",
+        "mentions_declined",
+        "labels_applied"
+      ],
+      "properties": {
+        "issues_triaged": { "type": "integer", "minimum": 0 },
+        "designs_posted": { "type": "integer", "minimum": 0 },
+        "prs_opened": { "type": "integer", "minimum": 0 },
+        "prs_ready": { "type": "integer", "minimum": 0 },
+        "ci_fixed": { "type": "integer", "minimum": 0 },
+        "mentions_handled": { "type": "integer", "minimum": 0 },
+        "mentions_declined": { "type": "integer", "minimum": 0 },
+        "labels_applied": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "repo", "number", "url", "summary"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["pr_ready", "pr_opened", "pr_merged", "design_posted", "ci_fixed"]
+          },
+          "repo": { "type": "string", "pattern": "^EpiAware/[A-Za-z0-9._-]+$" },
+          "number": { "type": "integer", "minimum": 1 },
+          "url": {
+            "type": "string",
+            "pattern": "^https://github\\.com/EpiAware/",
+            "description": "Renderer boundary: MUST be an org-public URL or the build fails (DESIGN §6.5)."
+          },
+          "summary": { "type": "string", "maxLength": 300 }
+        }
+      }
+    },
+    "attention_delta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["new", "resolved", "open_total", "oldest_open_nights"],
+      "properties": {
+        "new": { "type": "integer", "minimum": 0 },
+        "resolved": { "type": "integer", "minimum": 0 },
+        "open_total": { "type": "integer", "minimum": 0 },
+        "oldest_open_nights": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "authorized_principals": {
+      "type": "array",
+      "description": "Enumerated numeric principal IDs (as strings) that could command the fleet this day — surfaced for review (DESIGN §5.4 redteam M9). No handles, no free text.",
+      "items": { "type": "string", "pattern": "^[0-9]+$" }
+    },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sessions",
+        "api_equiv_usd",
+        "by_tier",
+        "limit_errors",
+        "auth_mode",
+        "fallback_spend_gbp_month_to_date"
+      ],
+      "properties": {
+        "sessions": { "type": "integer", "minimum": 0 },
+        "api_equiv_usd": { "type": "number", "minimum": 0 },
+        "by_tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["low", "mid", "high"],
+          "properties": {
+            "low": { "type": "number", "minimum": 0 },
+            "mid": { "type": "number", "minimum": 0 },
+            "high": { "type": "number", "minimum": 0 }
+          }
+        },
+        "limit_errors": { "type": "integer", "minimum": 0 },
+        "auth_mode": { "type": "string", "enum": ["subscription", "api"] },
+        "fallback_spend_gbp_month_to_date": { "type": "number", "minimum": 0 }
+      }
+    },
+    "security_events": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["guard_refusals", "egress_denials", "injection_flags", "cap_hits"],
+      "properties": {
+        "guard_refusals": { "type": "integer", "minimum": 0 },
+        "egress_denials": { "type": "integer", "minimum": 0 },
+        "injection_flags": { "type": "integer", "minimum": 0 },
+        "cap_hits": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

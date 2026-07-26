@@ -1,0 +1,100 @@
+# policy/labels.yaml — the canonical label vocabulary (DESIGN §5.1, §5.2).
+#
+# Two namespaces, two reconciliation rules (DESIGN §5.2, PAIN-POINTS P21):
+#   * ea:*  (machine state) — AUTO-RECONCILED nightly by 00-sync: created if
+#     absent, RE-COLOURED to the canonical colour below. The fleet owns these.
+#   * human-facing labels — created IF ABSENT but NEVER re-coloured, and honour
+#     per-repo overrides. These belong to the humans; the fleet must not stomp a
+#     team's existing colour/description convention.
+#
+# gh-write also reads this file for its label ALLOW-LIST: a label may be applied
+# only if it is in the ea:* namespace OR listed here. `ea:*` is always allowed
+# even if a specific member is omitted below.
+#
+# Colours are 6-hex, no leading '#'. Keep descriptions short and neutral — they
+# are public and must never read as an accusation (DESIGN §5.1, CLAUDE.md rule 5).
+
+# ---------------------------------------------------------------------------
+# ea:* — machine state (auto-reconciled: create + re-colour)
+# ---------------------------------------------------------------------------
+ea_machine:
+  - name: "ea:triaged"
+    color: "5319e7"
+    description: "Triage pass complete; difficulty set. Cleared if the issue changes."
+  - name: "ea:design-wanted"
+    color: "1d76db"
+    description: "Queued for a design pass."
+  - name: "ea:designed"
+    color: "0e8a16"
+    description: "A design record has been posted; ready for implementation."
+  - name: "ea:in-progress"
+    color: "fbca04"
+    description: "An implementation container is working this item."
+  - name: "ea:waiting-on-human"
+    color: "d4c5f9"
+    description: "Ready for a human: review or a decision. Ages visibly; never escalates."
+  - name: "ea:agent-stuck"
+    color: "e99695"
+    description: "The fleet could not make progress and has stopped on this item."
+  - name: "ea:needs-human"
+    color: "b60205"
+    description: "Terminal: removed from every agent selector until a human relabels."
+  - name: "ea:needs-human-review"
+    color: "c2e0c6"
+    description: "Neutral flag for a human look. Never an accusation (DESIGN §5.1)."
+  - name: "ea:attempts:1"
+    color: "ededed"
+    description: "One consecutive failed attempt on this item."
+  - name: "ea:attempts:2"
+    color: "d0d0d0"
+    description: "Two consecutive failed attempts."
+  - name: "ea:attempts:3"
+    color: "a0a0a0"
+    description: "Three consecutive failed attempts (triggers agent-stuck)."
+  - name: "ea:unstick"
+    color: "0052cc"
+    description: "Human opt-in: let the unstick job work this PR."
+  - name: "ea:deps"
+    color: "cfd3d7"
+    description: "A dependency-bump PR from the weekly deps job."
+  - name: "ea:large-change-ok"
+    color: "fef2c0"
+    description: "Human override: this change may exceed the default diff cap."
+
+# ---------------------------------------------------------------------------
+# Human-facing labels (create-if-absent, NEVER re-coloured, per-repo overridable)
+# `design:deep` lives here too: it is human-set and NOT in the ea:* namespace,
+# so it is created-if-absent and never re-coloured (DESIGN §5.1).
+# ---------------------------------------------------------------------------
+human_facing:
+  - name: "code-owner-review"
+    color: "5319e7"
+    description: "A code owner should review this."
+  - name: "difficulty:easy"
+    color: "c2e0c6"
+    description: "Small, well-scoped change."
+  - name: "difficulty:medium"
+    color: "fbca04"
+    description: "Moderate change; some judgement required."
+  - name: "difficulty:hard"
+    color: "e99695"
+    description: "Large or subtle change; likely human-led."
+  - name: "design:deep"
+    color: "1d76db"
+    description: "Request a deep design pass (high tier)."
+
+# ---------------------------------------------------------------------------
+# Per-repo overrides (DESIGN §5.2). Only human-facing labels may be overridden;
+# ea:* is fixed org-wide. Use this where a repo already ships a conflicting
+# convention — e.g. EpiNow2's own difficulty scheme (PAIN-POINTS P21). An
+# override with `skip: true` means "this repo owns this label; do not create,
+# do not touch". A `map:` remaps a canonical name onto the repo's native label.
+overrides:
+  EpiAware/EpiNow2:
+    # EpiNow2 has its own difficulty taxonomy; do not create or recolour ours.
+    - name: "difficulty:easy"
+      skip: true
+    - name: "difficulty:medium"
+      skip: true
+    - name: "difficulty:hard"
+      skip: true

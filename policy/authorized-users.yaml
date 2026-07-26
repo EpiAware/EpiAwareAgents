@@ -1,0 +1,66 @@
+# policy/authorized-users.yaml — the command-authority allowlist (DESIGN §5.4).
+#
+# Authorization for a mentioned command is decided DETERMINISTICALLY, BEFORE any
+# model runs, and ALWAYS by NUMERIC USER ID — never by handle (DESIGN §5.4,
+# PAIN-POINTS P10). Handles are reusable after rename/deletion and are trivially
+# spoofed in text; a numeric id is stable and unforgeable. The handle fields
+# below are DOCUMENTATION ONLY and are never matched against.
+#
+# The effective principal for a mention is:
+#     (allowlist_ids  UNION  codeowners_user_ids  UNION  resolved_team_ids)
+#   MINUS deny_ids
+# and additionally requires: author is not a [bot]; author_association is
+# OWNER or MEMBER computed against the CANONICAL org repo (never a fork); and the
+# comment was not edited after creation / by a third party (DESIGN §5.4).
+#
+# Authorization grants SCHEDULING, never elevated capability. An authorized
+# request still runs under the tightest tool profile and a task-scoped token.
+#
+# CODEOWNERS-or-allowlist coverage is a HARD per-repo install precondition
+# (DESIGN §5.4, PAIN-POINTS P14): a repo with no CODEOWNERS on its default
+# branch MUST have an explicit id here or the fleet fails closed for it.
+#
+# The effective principal set is ENUMERATED into the audit log and the daily
+# report for review (DESIGN §5.4, §6.3 authorized_principals). Prefer explicit
+# ids here over CODEOWNERS-team expansion for command authority.
+
+# --- explicit authorized ids (numeric GitHub user ids) ----------------------
+# Placeholder ids below are NOT real. Fill each with the account's real numeric
+# id at install (e.g. `gh api users/<login> --jq .id`), then commit. Never store
+# a token here — ids are public, tokens are not.
+authorized:
+  - id: 0000000            # PLACEHOLDER — replace with @seabbs's real numeric id
+    handle: seabbs         # documentation only; NOT used for matching
+    role: operator
+    note: >
+      The operator. Always authorized in every repo. Also the only maintainer
+      permitted to set the elevated human-only labels (ea:large-change-ok,
+      ea:unstick, design:deep) per policy/repos.yaml maintainers block.
+  # Add further maintainers with a one-line PR — id + handle + role. This is the
+  # handover path (PAIN-POINTS P20); a second maintainer needs an id here AND a
+  # maintainers entry in policy/repos.yaml.
+
+# --- deny list (subtracted last; wins over every grant) ---------------------
+# Ids here are NEVER authorized even if they appear via CODEOWNERS or a team.
+# Use for retired accounts or a compromised id pending rotation. Empty for now.
+deny: []
+
+# --- team-expansion policy (DESIGN §5.4, PAIN-POINTS P10 M9) -----------------
+# Nested-team expansion is BOUNDED and auditable. Explicit ids above are
+# preferred over team expansion for command authority; teams are a convenience,
+# not the trust root.
+team_expansion:
+  enabled: false                 # v1: explicit ids + CODEOWNERS only (fail closed)
+  max_depth: 1                   # if enabled: how deep nested teams resolve
+  enumerate_to_audit: true       # the resolved id set is logged + reported for review
+
+# --- per-repo authority source (mirrors repos.yaml `authz`) -----------------
+# Records, per repo, whether command authority comes from CODEOWNERS (fetched
+# from the DEFAULT BRANCH via API only), this allowlist, or both. A repo absent
+# here with no CODEOWNERS is UNCOVERED and the fleet declines all commands on it.
+per_repo:
+  EpiAware/EpiAware.jl:        both
+  EpiAware/EpiNow2:            codeowners
+  EpiAware/epinowcast:         codeowners
+  EpiAware/primarycensored:    allowlist    # no CODEOWNERS yet -> allowlist only
+  EpiAware/EpiAwareAgents:     both

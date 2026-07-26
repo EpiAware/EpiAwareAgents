@@ -1,0 +1,79 @@
+{# day.html.j2 — one full daily record. #}
+{% extends "base.html.j2" %}
+{% import "_macros.html.j2" as m %}
+{% block content %}
+
+<p class="crumb"><a href="/index.html">← Needs you</a></p>
+<h1>{{ record.date }}</h1>
+
+<section class="narrative">
+  {% if record.fallback_narrative %}<p class="note">(auto-generated headline — the narrative call fell back)</p>{% endif %}
+  <p class="headline">{{ record.narrative.headline or "No narrative for this day." }}</p>
+  {% if record.narrative.bullets %}
+  <ul class="bullets">
+    {% for b in record.narrative.bullets %}<li>{{ b }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+</section>
+
+<section class="numbers">
+  <h2>Numbers</h2>
+  {{ m.count_grid(record.counts) }}
+</section>
+
+{% if record.actions %}
+<section class="actions">
+  <h2>Actions</h2>
+  <ul class="action-list">
+    {% for a in record.actions %}
+    <li>
+      <span class="atype">{{ a.type }}</span>
+      <a href="{{ a.url }}">{{ a.repo }}#{{ a.number }}</a> — {{ a.summary }}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="usage">
+  <h2>Usage &amp; safety</h2>
+  <p>
+    {{ record.usage.sessions }} sessions ·
+    ${{ '%.2f' % record.usage.api_equiv_usd }} API-equivalent
+    (low ${{ '%.2f' % record.usage.by_tier.low }},
+     mid ${{ '%.2f' % record.usage.by_tier.mid }},
+     high ${{ '%.2f' % record.usage.by_tier.high }}) ·
+    {{ record.usage.limit_errors }} limit errors ·
+    auth: {{ record.usage.auth_mode }}
+    {% if record.usage.fallback_spend_gbp_month_to_date %} · fallback £{{ '%.2f' % record.usage.fallback_spend_gbp_month_to_date }} MTD{% endif %}
+  </p>
+  <p class="security">
+    Security events —
+    {{ record.security_events.guard_refusals }} guard refusals,
+    {{ record.security_events.egress_denials }} egress denials,
+    {{ record.security_events.injection_flags }} injection flags,
+    {{ record.security_events.cap_hits }} cap hits.
+  </p>
+  {% if record.authorized_principals %}
+  <p class="principals">Authorized principal IDs today: {{ record.authorized_principals|join(', ') }}.</p>
+  {% endif %}
+</section>
+
+<details class="ops-log">
+  <summary>Per-job run log</summary>
+  <table class="jobs">
+    <thead><tr><th>Job</th><th>Runs</th><th>OK</th><th>Fail</th><th>Stuck</th><th>Wallclock</th><th>Tier</th></tr></thead>
+    <tbody>
+      {% for j in record.jobs %}
+      <tr>
+        <td>{{ j.job }}</td><td>{{ j.runs }}</td><td>{{ j.ok }}</td>
+        <td>{{ j.fail }}</td><td>{{ j.stuck }}</td>
+        <td>{{ (j.wallclock_s // 60) }}m {{ (j.wallclock_s % 60) }}s</td>
+        <td>{{ j.model }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</details>
+
+{% endblock %}

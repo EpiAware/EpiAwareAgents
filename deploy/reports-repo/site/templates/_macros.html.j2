@@ -1,0 +1,29 @@
+{# _macros.html.j2 — small reusable fragments. All output is autoescaped. #}
+
+{% macro attention_item(item) %}
+<li class="att att-{{ item.severity }}">
+  <span class="sev sev-{{ item.severity }}">{{ item.severity }}</span>
+  <div class="att-body">
+    <p class="att-action">{{ item.next_action_text }}</p>
+    <p class="att-meta">
+      {% if item.url %}<a href="{{ item.url }}">{{ item.repo }}{% if item.number %}#{{ item.number }}{% endif %}</a>{% else %}{{ item.repo }}{% endif %}
+      · {{ item.state }}
+      · {{ item.nights_open }} night{{ '' if item.nights_open == 1 else 's' }} open
+      {% if item.get('changed_since_last_build') %}<span class="tag-new">new/changed</span>{% endif %}
+    </p>
+  </div>
+</li>
+{% endmacro %}
+
+{% macro count_grid(counts) %}
+<ul class="counts">
+  <li><b>{{ counts.issues_triaged }}</b> triaged</li>
+  <li><b>{{ counts.designs_posted }}</b> designs</li>
+  <li><b>{{ counts.prs_opened }}</b> PRs opened</li>
+  <li><b>{{ counts.prs_ready }}</b> PRs ready</li>
+  <li><b>{{ counts.ci_fixed }}</b> CI fixed</li>
+  <li><b>{{ counts.mentions_handled }}</b> mentions</li>
+  <li><b>{{ counts.mentions_declined }}</b> declined</li>
+  <li><b>{{ counts.labels_applied }}</b> labels</li>
+</ul>
+{% endmacro %}

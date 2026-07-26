@@ -1,0 +1,7 @@
+# Host-side deps for site/build.py (DESIGN §6.5, R8). Stdlib does everything
+# else; these two are the only third-party packages the reports site needs.
+#   jinja2     — autoescaping static template renderer (the security boundary)
+#   jsonschema — validate every record against data/schema/*.schema.json
+# Install into a host virtualenv: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+jinja2>=3.1,<4
+jsonschema>=4.18,<5

@@ -1,0 +1,49 @@
+# deploy/epiaware-agent@.timer — templated timer for ONE fleet job (%i).
+#
+# DESIGN §5.11 / R11 / P18. systemd TIMERS, not cron, with Persistent=true: a
+# desktop that was asleep or off when a run was due CATCHES UP on wake — the
+# single largest reliability hole otherwise (realism §5). One timer instance per
+# job maps 1:1 to the paired epiaware-agent@%i.service.
+#
+# ---------------------------------------------------------------------------
+# THE REAL SCHEDULE IS HOST-LOCAL AND NOT COMMITTED (DESIGN §4.2).
+# ---------------------------------------------------------------------------
+# The exact OnCalendar minute offsets are jittered per host and MUST NOT live in
+# the public repo (a committed schedule tells an attacker exactly when to time a
+# prompt injection). So this template deliberately carries NO OnCalendar of its
+# own: on its own it is inert and fires nothing. Each job's real, jittered
+# OnCalendar is installed as a host-local drop-in:
+#
+#   /etc/systemd/system/epiaware-agent@<job>.timer.d/schedule.conf
+#
+# deploy/README.md maps the DESIGN §5.11 windows to jobs and shows how to
+# generate those drop-ins with a per-host random offset. This template supplies
+# only the host-independent behaviour: Persistent catch-up and a small extra
+# randomised delay so instances never all fire on the same second.
+
+[Unit]
+Description=Timer for EpiAwareAgents fleet job (%i)
+Documentation=https://github.com/EpiAware/EpiAwareAgents
+
+[Timer]
+# Catch up a run missed while the machine was asleep/off (R11 / P18). This is
+# the whole reason for timers-not-cron.
+Persistent=true
+
+# Host-local drop-in supplies OnCalendar=<jittered window>. Without it the timer
+# is inert by design (fail-safe: an un-provisioned host does nothing).
+# Example (DO NOT COMMIT real values — see deploy/README.md):
+#   OnCalendar=*-*-* 21:00:00 Europe/London     # e.g. the 'sync' job
+
+# Extra per-fire randomised spread on top of the host jitter, so two jobs whose
+# windows collide (DST twice a year — DESIGN §5.11) don't start on the same
+# second and blow the max-2-concurrent-containers cap.
+RandomizedDelaySec=180
+AccuracySec=30s
+
+# All times are interpreted in the unit's configured timezone; the DESIGN §5.11
+# windows are Europe/London. London vs Anthropic's UTC-anchored quota windows
+# shift by an hour twice a year — budgets carry slack for it (DESIGN §5.11).
+
+[Install]
+WantedBy=timers.target

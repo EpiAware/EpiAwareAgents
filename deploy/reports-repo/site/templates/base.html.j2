@@ -1,0 +1,38 @@
+{# base.html.j2 — shared shell. Autoescape is ON (build.py): every {{ ... }}
+   below is escaped; nothing is ever marked |safe. Mobile-first; Sam reads on
+   his phone. #}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page_title }} · EpiAware agents</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="alternate" type="application/atom+xml" title="EpiAware agent activity" href="/feed.xml">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/index.html">EpiAware agents</a>
+    <nav class="nav">
+      {% for href, label in nav_pages %}
+      <a href="{{ href }}"{% if label == page_title %} aria-current="page"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </nav>
+  </header>
+
+  {% if snooze.active %}
+  <div class="banner banner-snooze" role="status">
+    Snoozed{% if snooze.until %} until {{ snooze.until }}{% endif %} — attention ageing is frozen{% if snooze.reason %} ({{ snooze.reason }}){% endif %}.
+  </div>
+  {% endif %}
+
+  <main class="wrap">
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="foot">
+    <p>Private EpiAware maintainer report · served tailnet-only · built {{ now }}.</p>
+    <p>The github.com view of <code>EpiAware/EpiAwareAgentReports</code> is the always-available fallback reader. Problems? mention @Seabbs.</p>
+  </footer>
+</body>
+</html>

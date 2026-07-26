@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "date": "2026-07-26",
+  "generated_at": "2026-07-27T05:00:12Z",
+  "fallback_narrative": false,
+  "narrative": {
+    "headline": "1 PR ready for your review; the oldest blocked item is now 9 nights old.",
+    "bullets": [
+      "EpiNow2 #812 passed internal review and is waiting on you.",
+      "2 new issues triaged, 3 designs posted, 2 CI failures fixed overnight.",
+      "1 mention from a verified org member was declined (not authorized) and rate-limited.",
+      "Usage sat in the green band: $24.80 API-equivalent, no limit errors."
+    ]
+  },
+  "jobs": [
+    { "job": "sync", "runs": 1, "ok": 1, "fail": 0, "stuck": 0, "wallclock_s": 41, "model": "low" },
+    { "job": "triage", "runs": 4, "ok": 4, "fail": 0, "stuck": 0, "wallclock_s": 612, "model": "low" },
+    { "job": "design", "runs": 3, "ok": 3, "fail": 0, "stuck": 0, "wallclock_s": 2140, "model": "high" },
+    { "job": "implement", "runs": 2, "ok": 1, "fail": 1, "stuck": 0, "wallclock_s": 5123, "model": "mid" },
+    { "job": "unstick", "runs": 2, "ok": 2, "fail": 0, "stuck": 0, "wallclock_s": 1380, "model": "mid" },
+    { "job": "mentions", "runs": 5, "ok": 4, "fail": 1, "stuck": 0, "wallclock_s": 903, "model": "mid" },
+    { "job": "report", "runs": 1, "ok": 1, "fail": 0, "stuck": 0, "wallclock_s": 22, "model": "low" }
+  ],
+  "counts": {
+    "issues_triaged": 6,
+    "designs_posted": 3,
+    "prs_opened": 1,
+    "prs_ready": 1,
+    "ci_fixed": 2,
+    "mentions_handled": 4,
+    "mentions_declined": 2,
+    "labels_applied": 41
+  },
+  "actions": [
+    {
+      "type": "pr_ready",
+      "repo": "EpiAware/EpiNow2",
+      "number": 812,
+      "url": "https://github.com/EpiAware/EpiNow2/pull/812",
+      "summary": "Fix off-by-one in the forecast horizon default; tests added."
+    },
+    {
+      "type": "ci_fixed",
+      "repo": "EpiAware/EpiAware.jl",
+      "number": 337,
+      "url": "https://github.com/EpiAware/EpiAware.jl/pull/337",
+      "summary": "Re-pinned a moved Manifest entry so CI is green again."
+    },
+    {
+      "type": "design_posted",
+      "repo": "EpiAware/EpiNow2",
+      "number": 799,
+      "url": "https://github.com/EpiAware/EpiNow2/issues/799",
+      "summary": "Design for the new observation-model option, marked difficulty:medium."
+    }
+  ],
+  "attention_delta": { "new": 2, "resolved": 1, "open_total": 11, "oldest_open_nights": 9 },
+  "authorized_principals": ["1500042", "2087713", "44119843"],
+  "usage": {
+    "sessions": 27,
+    "api_equiv_usd": 24.80,
+    "by_tier": { "low": 3.10, "mid": 20.70, "high": 1.00 },
+    "limit_errors": 0,
+    "auth_mode": "subscription",
+    "fallback_spend_gbp_month_to_date": 0.0
+  },
+  "security_events": { "guard_refusals": 0, "egress_denials": 0, "injection_flags": 0, "cap_hits": 1 }
+}

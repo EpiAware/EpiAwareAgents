@@ -155,13 +155,37 @@ def normalize_relpath(path):
     return norm
 
 
-def assert_no_symlink(clone_root, relpath):
-    """Reject if any existing component of the target is a symlink, or if the
-    resolved path escapes the clone root. Operates on the FRESH clone only."""
+def tree_symlinks(clone_root, ref):
+    """Set of paths that are symlinks in the git tree (mode 120000).
+
+    Read from git's tree metadata, NOT the working copy: we deliberately check
+    out with core.symlinks=false (so a repo symlink materialises as an inert
+    regular file and can never be followed), which means os.path.islink cannot
+    see them. The tree is authoritative regardless of checkout behaviour.
+    """
+    out = subprocess.run(GIT_HARDENED + ["ls-tree", "-r", ref], cwd=clone_root,
+                         env=GIT_ENV, capture_output=True, check=True)
+    syms = set()
+    for line in out.stdout.decode("utf-8", "replace").splitlines():
+        # "<mode> <type> <sha>\t<path>"
+        meta, _, path = line.partition("\t")
+        if meta.split(" ", 1)[0] == "120000":
+            syms.add(path)
+    return syms
+
+
+def assert_no_symlink(clone_root, relpath, tree_syms):
+    """Reject if the target path, or any ancestor, is a symlink in the base
+    tree, or if the resolved path escapes the clone root (defence in depth)."""
+    if relpath in tree_syms:
+        raise Refuse("target is a symlink in the base tree: %s" % relpath)
+    parts = relpath.split("/")
+    for i in range(1, len(parts)):
+        if "/".join(parts[:i]) in tree_syms:
+            raise Refuse("symlinked directory component in path: %s" % relpath)
+    # belt-and-suspenders filesystem checks on the fresh clone
     full = os.path.join(clone_root, relpath)
     real_root = os.path.realpath(clone_root)
-    # walk each parent that currently exists inside the clone
-    parts = relpath.split("/")
     cur = clone_root
     for p in parts[:-1]:
         cur = os.path.join(cur, p)
@@ -377,9 +401,14 @@ def main(argv):
             die("clone of base %r failed: %s" % (base, e.stderr.decode("utf-8", "replace")), 20)
 
         try:
+            tree_syms = tree_symlinks(clone_root, base)
+        except subprocess.CalledProcessError as e:
+            die("cannot read base tree: %s" % e.stderr.decode("utf-8", "replace"), 20)
+
+        try:
             total_changed = 0
             for op, rel, entry in norm_entries:
-                assert_no_symlink(clone_root, rel)
+                assert_no_symlink(clone_root, rel, tree_syms)
                 base_content = read_base_file(clone_root, rel)
                 if op == "delete":
                     if base_content is None:
@@ -439,9 +468,13 @@ def main(argv):
 
             # push: token via an env-reading credential helper, NEVER in the URL
             # and NEVER on argv. EA_GH_TOKEN must be exported by the caller.
-            if not os.environ.get("EA_GH_TOKEN"):
+            # EA_GITHUB_BASE is host-config only (default github.com; also lets a
+            # GitHub Enterprise base be set) — never attacker-supplied.
+            base_url = os.environ.get("EA_GITHUB_BASE", "https://github.com").rstrip("/")
+            local_remote = base_url.startswith("file://") or base_url.startswith("/")
+            if not local_remote and not os.environ.get("EA_GH_TOKEN"):
                 die("EA_GH_TOKEN not set (needed to push)", 20)
-            remote = "https://github.com/%s.git" % repo
+            remote = "%s/%s.git" % (base_url, repo)
             helper = ('!f() { printf "username=x-access-token\\npassword=%s\\n" '
                       '"$EA_GH_TOKEN"; }; f')
             push = subprocess.run(
@@ -452,6 +485,8 @@ def main(argv):
                 die("push failed: %s" % push.stderr.decode("utf-8", "replace").strip(), 20)
         except subprocess.CalledProcessError as e:
             die("apply failed: %s" % e.stderr.decode("utf-8", "replace").strip(), 20)
+        except OSError as e:
+            die("apply failed writing files: %s" % e, 20)
 
         audit({
             "kind": "push_applied", "repo": repo, "branch": branch, "base": base,

@@ -1,0 +1,118 @@
+# policy/repos.yaml — the fleet: which repos, at what tier, with what per-repo
+# rules. This file MIRRORS the GitHub App's "Only select repositories"
+# installation (DESIGN §3.1); a repo not listed here is not touched, and adding
+# a repo is a two-step change (install the App on it, add it here).
+#
+# All names are safe org-public identifiers. No secrets, hostnames, or paths.
+#
+# `tier` is the WRITE posture the design intends for the repo, NOT a model tier:
+#   write  — full pipeline may eventually open PRs here (v2+).
+#   triage — read-mostly: triage, mentions (comment/label only), design notes;
+#            never a code-changing PR from the fleet.
+# In v1 the whole fleet is read-mostly regardless of tier (DESIGN §9 v1); the
+# tier declares intent so v2 needs no re-survey.
+#
+# CODEOWNERS-or-allowlist coverage is a HARD per-repo install precondition
+# (DESIGN §5.4, PAIN-POINTS P14): every listed repo MUST resolve mention
+# authority either from a CODEOWNERS file on its default branch or from an
+# explicit entry in policy/authorized-users.yaml. `authz` records which.
+
+# Difficulty taxonomy must be reconciled with each repo's existing labels
+# BEFORE the first 00-sync (PAIN-POINTS P21); `difficulty_labels` records
+# whether the canonical difficulty:* scheme is native or mapped.
+
+defaults:
+  lang: unknown
+  tier: triage
+  # Dependency posture (DESIGN §5.8 / PAIN-POINTS P23): does 45-deps drive
+  # dep-bumps itself, or only unstick an existing bot's PRs?
+  #   fleet      — 45-deps opens the weekly dep-bump PR.
+  #   compathelper / dependabot — that tool owns bumps; 45-deps only unsticks.
+  #   none       — no dependency automation for this repo.
+  deps: none
+  difficulty_labels: canonical   # uses ea/difficulty:* as-is
+  authz: codeowners              # codeowners | allowlist | both
+
+repos:
+  - name: EpiAware/EpiAware.jl
+    lang: julia
+    tier: write
+    deps: compathelper           # CompatHelper already runs; fleet only unsticks
+    authz: both
+    notes: >
+      Reference Julia package for the org. Respect Manifest.toml; Pkg.update
+      only ever in 45-deps. Formatter/style config is authoritative
+      (see .claude/rules/julia.md).
+
+  - name: EpiAware/EpiNow2
+    lang: r
+    tier: write
+    deps: none                   # CRAN package; deps managed by maintainers
+    difficulty_labels: mapped    # EpiNow2 has its own difficulty scheme — MAP,
+                                 # do not re-colour (DESIGN §5.2, P21)
+    authz: codeowners
+    notes: >
+      Flagship R package feeding public-health work — treat as a supply-chain
+      target (DESIGN §4.1). tidyverse/roxygen2/testthat conventions
+      (see .claude/rules/r.md).
+
+  - name: EpiAware/epinowcast
+    lang: r
+    tier: write
+    deps: none
+    authz: codeowners
+    notes: R nowcasting package. R CMD check must stay clean.
+
+  - name: EpiAware/primarycensored
+    lang: r
+    tier: triage
+    deps: none
+    authz: allowlist             # no CODEOWNERS yet -> allowlist is the source
+    notes: >
+      Smaller utility package; read-mostly. Precondition: keep an
+      authorized-users allowlist entry until a CODEOWNERS file lands.
+
+  - name: EpiAware/EpiAwareAgents
+    lang: mixed
+    tier: write
+    deps: dependabot
+    authz: both
+    notes: >
+      This repo (the fleet's own harness/config). The App may OPEN PRs here
+      (e.g. 55-retro convention diffs) but can NEVER merge them — CODEOWNERS
+      review is required and the App cannot approve its own PR (DESIGN §3.4).
+
+# Reports/data repo — PRIVATE. Written by the report-publish token only
+# (contents:write, this repo alone; DESIGN §3.2). Not a general fleet target:
+# no triage, no mentions, no design here.
+reports_repo: EpiAware/EpiAwareAgentReports
+
+# Weekly retrospective targets (DESIGN §5.9 / D2 / PAIN-POINTS P27). The retro
+# may file AT MOST 2 pattern-issues/week, only against repos in THIS list, only
+# with >=2-repo evidence, always as issues or human-merged PRs — never a direct
+# push. Keep the list short; it is the blast radius of the standards loop.
+standards_targets:
+  - name: EpiAware/.github          # org-wide community health / shared templates
+    kind: org-standards
+  - name: EpiAware/epiaware-templates
+    kind: templates
+  - name: EpiAware/epiaware-tooling
+    kind: shared-tooling
+  - name: EpiAware/EpiAwareAgents    # our own conventions: .claude/rules, skills, prompts
+    kind: self                       # fixes here land as human-merged PRs, not issues
+
+# Maintainers block (DESIGN §2.2 repos.yaml "maintainers block"; PAIN-POINTS
+# P20/P4-Q4). Command authority resolves to numeric IDs in
+# policy/authorized-users.yaml — this block is the human-readable roster and
+# records WHO may set the elevated, human-only labels.
+maintainers:
+  # The operator. Numeric id lives in authorized-users.yaml (never a handle for
+  # authorization — DESIGN §5.4). Handle here is documentation only.
+  - handle: seabbs
+    role: operator
+    may_set:
+      - ea:large-change-ok    # lift the 400-line diff cap on a specific PR
+      - ea:unstick            # opt an external/other PR into the unstick job
+      - design:deep           # request a deep design pass
+  # Add a second maintainer with a one-line PR here AND an id in
+  # authorized-users.yaml (the handover path, DESIGN §2.2 / PAIN-POINTS P20).

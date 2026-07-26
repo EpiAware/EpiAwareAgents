@@ -18,12 +18,14 @@
 currency: USD
 per: 1000000            # prices are per 1,000,000 tokens
 
+# Keyed by tier only (model ids live SOLELY in policy/models.yaml + the adapter,
+# DESIGN §7.1). To see which id a tier maps to, read models.yaml — not here.
 tiers:
-  high:                 # claude-opus-5
+  high:                 # top tier
     input: 5.0
     output: 25.0
     cache_read: 0.5     # ~= input * 0.1 with prompt caching (snapshot §7)
-  mid:                  # claude-sonnet-5
+  mid:                  # working tier
     input: 3.0          # standard; intro 2.0 through 2026-08-31
     output: 15.0        # standard; intro 10.0 through 2026-08-31
     cache_read: 0.3
@@ -31,7 +33,7 @@ tiers:
       input: 2.0
       output: 10.0
       until: "2026-08-31"
-  low:                  # claude-haiku-4-5
+  low:                  # cheap tier
     input: 1.0
     output: 5.0
     cache_read: 0.1

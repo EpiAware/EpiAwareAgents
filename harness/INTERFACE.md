@@ -86,7 +86,7 @@ Callers (`agentctl`, `jobs/*/run.sh`, and on the host `bin/finish-job` /
   ],
   "usage": {
     "tier": "mid",
-    "model": "claude-sonnet-5",
+    "model": "<mid-tier id, resolved from policy/models.yaml>",
     "auth_mode": "subscription",
     "input_tokens": 41233,
     "output_tokens": 2104,

@@ -22,6 +22,11 @@ To ask the bot to do something, mention it **exactly** as:
 
 Notes that determine whether a mention is even seen:
 
+- **Tag the bot in a comment, not the issue/PR body.** In v1 the bot acts only
+  on mentions in **comments** (issue comments and PR review comments), which it
+  can fully verify were not edited to launder a command. A mention in the
+  original issue or PR *body* is not acted on. Open the issue, then add a
+  comment that mentions the bot.
 - The mention must be a **real mention** in the rendered comment. A mention
   inside a code span (`` `@epiaware-agent` ``), a fenced code block, or a
   blockquote is deliberately **ignored** — the bot parses Markdown and errs

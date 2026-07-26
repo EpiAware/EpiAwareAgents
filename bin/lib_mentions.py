@@ -380,214 +380,32 @@ def is_org_url(url: str, org: str) -> bool:
 # of repos.yaml / authorized-users.yaml.
 
 class YamlError(ValueError):
+    """Raised when a policy YAML file cannot be parsed. Callers (poll-mentions)
+    treat it as fail-closed."""
     pass
 
 
-def _yaml_scalar(s: str):
-    s = s.strip()
-    if s == "":
-        return None
-    if len(s) >= 2 and s[0] in "\"'" and s[-1] == s[0]:
-        return s[1:-1]
-    low = s.lower()
-    if low in ("null", "~"):
-        return None
-    if low == "true":
-        return True
-    if low == "false":
-        return False
-    try:
-        return int(s)
-    except ValueError:
-        pass
-    try:
-        return float(s)
-    except ValueError:
-        pass
-    return s
-
-
-def _split_top_commas(inner: str):
-    parts, depth, buf, q = [], 0, [], None
-    for c in inner:
-        if q:
-            buf.append(c)
-            if c == q:
-                q = None
-            continue
-        if c in "\"'":
-            q = c
-            buf.append(c)
-        elif c in "[{":
-            depth += 1
-            buf.append(c)
-        elif c in "]}":
-            depth -= 1
-            buf.append(c)
-        elif c == "," and depth == 0:
-            parts.append("".join(buf))
-            buf = []
-        else:
-            buf.append(c)
-    if buf:
-        parts.append("".join(buf))
-    return [p.strip() for p in parts if p.strip() != ""]
-
-
-def _yaml_flow_or_scalar(s: str):
-    s = s.strip()
-    if s.startswith("[") and s.endswith("]"):
-        inner = s[1:-1].strip()
-        return [] if not inner else [_yaml_flow_or_scalar(x) for x in _split_top_commas(inner)]
-    if s.startswith("{") and s.endswith("}"):
-        inner = s[1:-1].strip()
-        d = {}
-        for part in _split_top_commas(inner):
-            k, _, v = part.partition(":")
-            d[_yaml_unquote_key(k)] = _yaml_flow_or_scalar(v)
-        return d
-    return _yaml_scalar(s)
-
-
-def _yaml_unquote_key(k: str) -> str:
-    k = k.strip()
-    if len(k) >= 2 and k[0] in "\"'" and k[-1] == k[0]:
-        return k[1:-1]
-    return k
-
-
-def _yaml_strip_comment(line: str) -> str:
-    q = None
-    for i, c in enumerate(line):
-        if q:
-            if c == q:
-                q = None
-        elif c in "\"'":
-            q = c
-        elif c == "#" and (i == 0 or line[i - 1] in " \t"):
-            return line[:i]
-    return line
-
-
-def _yaml_preprocess(text: str):
-    out = []
-    for raw in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        if "\t" in (raw[: len(raw) - len(raw.lstrip(" \t"))]):
-            raise YamlError("tab in indentation is not supported")
-        line = _yaml_strip_comment(raw)
-        if line.strip() == "":
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        if line.strip() == "---":
-            continue  # document marker
-        out.append((indent, line.strip()))
-    return out
-
-
-def _yaml_split_kv(text: str):
-    q = None
-    for i, c in enumerate(text):
-        if q:
-            if c == q:
-                q = None
-        elif c in "\"'":
-            q = c
-        elif c == ":" and (i + 1 == len(text) or text[i + 1] in " \t"):
-            return _yaml_unquote_key(text[:i]), text[i + 1:].strip()
-    return _yaml_unquote_key(text), None
-
-
-def _yaml_node(lines, i, indent):
-    if lines[i][1] == "-" or lines[i][1].startswith("- "):
-        return _yaml_seq(lines, i, indent)
-    return _yaml_map(lines, i, indent)
-
-
-def _yaml_map(lines, i, indent):
-    result = {}
-    while i < len(lines):
-        ind, text = lines[i]
-        if ind < indent:
-            break
-        if ind > indent:
-            raise YamlError("unexpected indentation in mapping")
-        key, val = _yaml_split_kv(text)
-        if val is None or val == "":
-            if i + 1 < len(lines) and lines[i + 1][0] > indent:
-                child, i = _yaml_node(lines, i + 1, lines[i + 1][0])
-                result[key] = child
-            elif (i + 1 < len(lines) and lines[i + 1][0] == indent
-                  and (lines[i + 1][1] == "-" or lines[i + 1][1].startswith("- "))):
-                # a block sequence whose '-' sits at the mapping key's indent
-                child, i = _yaml_seq(lines, i + 1, indent)
-                result[key] = child
-            else:
-                result[key] = None
-                i += 1
-        else:
-            result[key] = _yaml_flow_or_scalar(val)
-            i += 1
-    return result, i
-
-
-def _yaml_seq(lines, i, indent):
-    result = []
-    while i < len(lines):
-        ind, text = lines[i]
-        if ind != indent or not (text == "-" or text.startswith("- ")):
-            break
-        after = text[1:]
-        lead = len(after) - len(after.lstrip(" "))
-        item_text = after.strip()
-        item_indent = indent + 1 + lead
-        if item_text == "":
-            if i + 1 < len(lines) and lines[i + 1][0] > indent:
-                child, i = _yaml_node(lines, i + 1, lines[i + 1][0])
-                result.append(child)
-            else:
-                result.append(None)
-                i += 1
-        elif item_text[0] in "[{":
-            result.append(_yaml_flow_or_scalar(item_text))
-            i += 1
-        elif _looks_like_mapping(item_text):
-            lines[i] = (item_indent, item_text)  # re-anchor the map's first key
-            child, i = _yaml_map(lines, i, item_indent)
-            result.append(child)
-        else:
-            result.append(_yaml_scalar(item_text))
-            i += 1
-    return result, i
-
-
-def _looks_like_mapping(text: str) -> bool:
-    return _yaml_split_kv(text)[1] is not None
-
-
 def parse_yaml(text: str):
-    """Parse a YAML document. Returns dict/list/scalar (or {} if empty).
+    """Parse a YAML document with PyYAML safe_load. Returns dict/list/scalar
+    (or {} for an empty document).
 
-    Prefers PyYAML's safe_load when available — the real policy files use folded
-    block scalars (``notes: >``) and nested sequences-of-maps that the stdlib
-    subset parser below does not accept, and poll-mentions fatally die()s if
-    load fails (integration-review blocker 2). safe_load builds only plain
-    dict/list/str/number/bool/None, so it stays deterministic and injection-safe.
-    Falls back to the subset parser so a host without PyYAML still parses simple
-    configs. install.sh ensures PyYAML on the host; this is the shared contract,
-    fixed here rather than per-caller.
-    """
+    PyYAML is a required host dependency (scripts/install.sh checks for it). The
+    policy files use folded block scalars and nested sequences-of-maps; rather
+    than carry a ~200-line hand-rolled subset parser that was only ever a
+    fallback (P16 sustainability — one maintainer, fewer 3am surfaces), we use
+    the real thing. safe_load builds only plain dict/list/str/number/bool/None,
+    so it stays deterministic and injection-safe. A parse failure, or a missing
+    PyYAML, raises YamlError — which callers treat as fail-closed."""
     try:
-        import yaml as _pyyaml  # noqa: WPS433 (deliberate optional dependency)
-    except ImportError:
-        _pyyaml = None
-    if _pyyaml is not None:
+        import yaml as _pyyaml
+    except ImportError as exc:
+        raise YamlError("PyYAML is required on the host to parse policy YAML "
+                        "(apt: python3-yaml, or pip install pyyaml)") from exc
+    try:
         loaded = _pyyaml.safe_load(text)
-        return {} if loaded is None else loaded
-    lines = _yaml_preprocess(text)
-    if not lines:
-        return {}
-    value, _ = _yaml_node(lines, 0, lines[0][0])
-    return value
+    except _pyyaml.YAMLError as exc:
+        raise YamlError(str(exc)) from exc
+    return {} if loaded is None else loaded
 
 
 # ===========================================================================

@@ -274,8 +274,14 @@ def assert_bot_owned(repo, comment_id):
     data = api_get("/repos/%s/%s/issues/comments/%s" % (owner, name, comment_id))
     login = (data.get("user") or {}).get("login", "")
     body = data.get("body") or ""
-    if login != BOT_LOGIN and not BOT_MARKER_RE.search(body):
-        raise Denied("refusing to edit a comment not authored by the bot (author=%r)" % login)
+    # Require BOTH the bot author AND the bot marker (integration-review minor 3).
+    # The bot only ever edits its own marked status comment (mentions.py always
+    # writes the marker), so AND never rejects a legitimate edit — but it closes
+    # the footgun where a user typing "<!-- ea:m" in their own comment would
+    # satisfy an OR check. Marker = idempotency token, author = ownership; both.
+    if login != BOT_LOGIN or not BOT_MARKER_RE.search(body):
+        raise Denied("refusing to edit a comment not both bot-authored and "
+                     "bot-marked (author=%r)" % login)
 
 
 # --- planning: validate + compute charges + build the action, no mutation ---

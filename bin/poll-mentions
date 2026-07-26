@@ -744,23 +744,32 @@ def poll_repo(gh, org, repo, handle, allow_ids, deny_ids, cfg_team_slugs,
         gh, repo, "pulls/comments", SOURCE_REVIEW_COMMENT, rc_since, rc_etag,
         handle, "rc", cfg, org, repo_id, seen, streams, emitter)
 
-    # ---- issue / PR bodies (new items only) ----
-    is_since, is_etag = stream_state("issues")
-    try:
-        cands, new_etag, max_upd, not_mod = poll_body_stream(
-            gh, repo, is_since, is_etag, handle, is_since)
-    except RuntimeError as e:
-        warn("%s: %s" % (repo, e))
-        cands, new_etag, max_upd, not_mod = [], is_etag, is_since, True
-    if not not_mod:
-        for cand in cands:
-            key = "body:%d" % cand["issue_number"]
-            if key in seen:
-                continue
-            seen[:] = lm.ring_add(seen, key, SEEN_MAX)
-            _authorize_and_emit(cand, cand["source"], cfg, org, repo, repo_id,
-                                emitter)
-        streams["issues"] = {"since": max_upd, "etag": new_etag}
+    # ---- issue / PR bodies ----
+    # DISABLED IN v1 (fail closed). REST gives no reliable "was this body edited,
+    # and by whom" signal, so a write-access third party could edit an authorized
+    # author's brand-new issue body to launder a command onto the trusted author
+    # field before the poll sees it (PAIN-POINTS P10, integration-review minor 1).
+    # The comment and review-comment surfaces above ARE fully edit-protected
+    # (lm._was_edited), so v1 only accepts commands from comments — tag the bot in
+    # a COMMENT, not the issue body (documented in CONTRIBUTING.md). Re-enable in
+    # v2 once poll_body_stream cross-checks the body's GraphQL userContentEdits.
+    if os.environ.get("EA_ENABLE_BODY_MENTIONS") == "1":     # off by default in v1
+        is_since, is_etag = stream_state("issues")
+        try:
+            cands, new_etag, max_upd, not_mod = poll_body_stream(
+                gh, repo, is_since, is_etag, handle, is_since)
+        except RuntimeError as e:
+            warn("%s: %s" % (repo, e))
+            cands, new_etag, max_upd, not_mod = [], is_etag, is_since, True
+        if not not_mod:
+            for cand in cands:
+                key = "body:%d" % cand["issue_number"]
+                if key in seen:
+                    continue
+                seen[:] = lm.ring_add(seen, key, SEEN_MAX)
+                _authorize_and_emit(cand, cand["source"], cfg, org, repo, repo_id,
+                                    emitter)
+            streams["issues"] = {"since": max_upd, "etag": new_etag}
 
     cursor["seen"] = seen
     cursor["streams"] = streams

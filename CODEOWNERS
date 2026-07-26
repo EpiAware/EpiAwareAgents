@@ -1,0 +1,26 @@
+# CODEOWNERS — governs THIS repo (EpiAware/EpiAwareAgents).
+#
+# Code-owner review is REQUIRED on this repo's default branch (server-side
+# ruleset, bypass list empty). The agent can open PRs against its own harness
+# but can never approve or merge them — a human code owner must.
+#
+# This is intentionally a placeholder mapping. Adding a maintainer is a
+# one-line PR: add their handle to the line(s) below. Keep the fallback owner
+# ("*") always populated so no path is left unowned.
+#
+# NOTE: authorization to *direct the bot on fleet repos* is governed separately
+# by policy/authorized-users.yaml (numeric IDs). CODEOWNERS here governs who
+# must review changes to the fleet's own code.
+
+# Everything in this repo, by default.
+* @seabbs
+
+# Security-critical surfaces — same owner today; split out to a security-
+# reviewer handle here when a second maintainer joins (one-line change).
+/bin-host/           @seabbs
+/policy/             @seabbs
+/.claude/            @seabbs
+/harness/            @seabbs
+# GitHub blocks the App from committing to these regardless; listed for humans.
+/.github/workflows/  @seabbs
+/CODEOWNERS          @seabbs

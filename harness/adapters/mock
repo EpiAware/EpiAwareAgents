@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# harness/adapters/mock — replay a canned .ea-result.json from a fixtures dir so
+# the WHOLE pipeline (selectors, locks, gh-write, finish-job, reporting) runs in
+# CI and local dry-runs with ZERO model calls (DESIGN §8, harness/INTERFACE.md
+# §5). Scaffolded in v1; wired into tests/ in v2.
+#
+# It makes no network calls and spends no tokens: it resolves a fixture, copies
+# it verbatim to $EA_WORKDIR/.ea-result.json (stripping the test-only "_exit"
+# key), and exits with a code derived from the fixture's status (or forced by
+# "_exit"). With no fixture at all it synthesizes a valid status:ok result, so
+# the pipeline never breaks for want of a canned file.
+
+set -euo pipefail
+
+die() { printf 'adapter/mock: %s\n' "$*" >&2; exit 20; }   # 20 = harness-error
+
+SELF="$(readlink -f -- "$0")"
+ADAPTER_DIR="$(cd -- "$(dirname -- "$SELF")" && pwd)"       # …/harness/adapters
+HARNESS_DIR="$(dirname -- "$ADAPTER_DIR")"                  # …/harness
+REPO_ROOT="$(dirname -- "$HARNESS_DIR")"
+
+EA_WORKDIR="${EA_WORKDIR:-$PWD}"
+[ -d "$EA_WORKDIR" ] || die "EA_WORKDIR does not exist: $EA_WORKDIR"
+RESULT_FILE="$EA_WORKDIR/.ea-result.json"
+
+FIXTURES_DIR="${EA_MOCK_FIXTURES:-$ADAPTER_DIR/fixtures}"
+JOB_KIND="${JOB_KIND:-}"
+EA_ROLE="${EA_ROLE:-}"
+
+command -v python3 >/dev/null 2>&1 || die "python3 not found on PATH"
+
+# --- resolve the fixture (first hit wins; see INTERFACE.md §5) --------------
+FIXTURE=""
+if [ -n "${EA_MOCK_FIXTURE:-}" ]; then
+  [ -r "$EA_MOCK_FIXTURE" ] || die "EA_MOCK_FIXTURE not readable: $EA_MOCK_FIXTURE"
+  FIXTURE="$EA_MOCK_FIXTURE"
+else
+  for cand in \
+    "$FIXTURES_DIR/${JOB_KIND}.${EA_ROLE}.json" \
+    "$FIXTURES_DIR/${JOB_KIND}.json" \
+    "$FIXTURES_DIR/default.json"
+  do
+    if [ -n "${JOB_KIND}${EA_ROLE}" ] || [ "$cand" = "$FIXTURES_DIR/default.json" ]; then
+      if [ -r "$cand" ]; then FIXTURE="$cand"; break; fi
+    fi
+  done
+fi
+
+# --- emit the result (verbatim minus "_exit"; or synthesized) --------------
+# python does the JSON work so we never shell-parse JSON. It writes the result
+# atomically and prints the exit code to stdout for the shell to consume.
+EXIT_CODE="$(
+python3 - "$FIXTURE" "$RESULT_FILE" <<'PY'
+import json, os, sys
+
+fixture_path, result_path = sys.argv[1], sys.argv[2]
+
+def status_to_exit(status):
+    return 0 if status == "ok" else 10   # fail/stuck -> 10 (INTERFACE.md §3)
+
+if fixture_path and os.path.exists(fixture_path):
+    try:
+        with open(fixture_path) as fh:
+            data = json.load(fh)
+    except Exception as exc:
+        sys.stderr.write("adapter/mock: bad fixture JSON %s: %s\n" % (fixture_path, exc))
+        sys.exit(99)
+    forced = data.pop("_exit", None)          # test-only override, stripped out
+    status = data.get("status", "ok")
+    if status not in ("ok", "fail", "stuck"):
+        sys.stderr.write("adapter/mock: fixture status not in enum: %r\n" % (status,))
+        sys.exit(99)
+    exit_code = int(forced) if forced is not None else status_to_exit(status)
+else:
+    # no fixture anywhere: synthesize a valid ok result so CI never stalls
+    data = {
+        "schema_version": 1,
+        "status": "ok",
+        "summary": "mock adapter: no fixture found; synthesized ok result.",
+        "artifacts": [],
+        "changed_files": [],
+        "events": [],
+        "usage": {
+            "tier": os.environ.get("EA_TIER", ""),
+            "model": "mock",
+            "auth_mode": os.environ.get("EA_AUTH_MODE", "subscription"),
+            "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+            "num_turns": 0, "duration_s": 0.0, "api_equiv_usd": 0.0,
+            "is_error": False, "session_id": "mock",
+        },
+    }
+    exit_code = 0
+
+# stamp run identity into usage so the pipeline sees consistent tier/auth even
+# when a static fixture predates this run (does not alter the job outcome)
+usage = data.setdefault("usage", {})
+usage.setdefault("model", "mock")
+if os.environ.get("EA_TIER"):      usage["tier"] = os.environ["EA_TIER"]
+if os.environ.get("EA_AUTH_MODE"): usage["auth_mode"] = os.environ["EA_AUTH_MODE"]
+data.setdefault("schema_version", 1)
+
+tmp = result_path + ".tmp"
+with open(tmp, "w") as fh:
+    json.dump(data, fh, indent=2, sort_keys=False)
+    fh.write("\n")
+os.replace(tmp, result_path)
+print(exit_code)
+PY
+)" || die "fixture replay failed"
+
+case "$EXIT_CODE" in
+  ''|*[!0-9]*) die "fixture replay produced no valid exit code" ;;
+esac
+
+printf 'adapter/mock: replayed %s -> %s (exit %s)\n' \
+  "${FIXTURE:-<synthesized>}" "$RESULT_FILE" "$EXIT_CODE" >&2
+exit "$EXIT_CODE"

@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# ea-spawn — launch ONE fresh, disposable container for ONE work unit, per the
+# DESIGN §4.3 container contract, and manage the Anthropic-credential copy-in /
+# sync-back (DESIGN §3.3.5). Containers are cattle: read-only rootfs, tmpfs,
+# cap-drop ALL, no-new-privileges, single-repo fresh clone from a local mirror,
+# root-owned /harness mounted ro, GH token via a mode-0600 --env-file consumed
+# at create and deleted before start (never on argv, never in a remote URL).
+#
+# Credential handling (DESIGN §3.3.5, redteam C3): the persistent Max
+# credential store ($EA_SECRETS) is NEVER mounted into a container. At spawn we
+# copy it, under a shared host lock, into a per-job, tmpfs-backed, disposable
+# directory that IS bind-mounted rw as /run/creds so Claude Code can refresh
+# its OAuth token (the mount must be writable or refresh breaks). On a clean
+# exit only, the refreshed copy is synced back to the store under an exclusive
+# host lock (last-writer-wins). The per-job copy is shredded on every exit.
+#
+# Usage:
+#   ea-spawn --job-id ID --job-kind KIND --repo OWNER/REPO \
+#            --tier low|mid|high --role reader|actor|reviewer \
+#            [--ref GITREF] [--task-file HOSTPATH] [--max-turns N] \
+#            [--unit-timeout SECONDS] [--effort E] \
+#            [--auth-mode subscription|api] [--dry-run]
+#
+# The GH installation token is read from env EA_GH_TOKEN (preferred) or, if
+# absent, from a mode-0600 file named by --token-file. It is never accepted as
+# a plain argv value.
+#
+# On success prints the host workspace path to stdout; the caller reads
+# "$workspace/.ea-result.json" (harness result schema, DESIGN §8). Exit code is
+# the harness/run-job exit code (0 ok / 10 fail / 20 harness / 30 timeout), or
+# a nonzero container/spawn error.
+
+set -euo pipefail
+
+die() { printf 'ea-spawn: %s\n' "$*" >&2; exit 2; }
+
+EA_BIN="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+export PATH="$EA_BIN:$PATH"
+
+# --- environment (only ${EA_ROOT}-relative host paths) ----------------------
+: "${EA_ROOT:?EA_ROOT must be set (see deploy/host.env.example)}"
+: "${EA_CODE_ROOT:?EA_CODE_ROOT must be set (root-owned code tree parent)}"
+: "${EA_IMAGE:?EA_IMAGE must be set (pinned-digest runner image)}"
+EA_WORK="${EA_WORK:-$EA_ROOT/work}"
+EA_MIRRORS="${EA_MIRRORS:-$EA_ROOT/mirrors}"
+EA_SECRETS="${EA_SECRETS:-$EA_ROOT/secrets/anthropic}"
+EA_LOCKS="${EA_LOCKS:-$EA_ROOT/state/locks}"
+EA_RUNDIR="${EA_RUNDIR:-/run/ea}"          # tmpfs-backed runtime scratch
+EA_NETWORK="${EA_NETWORK:-bridge}"         # v1: default bridge (DESIGN §4.4)
+EA_SECCOMP="${EA_SECCOMP:-}"               # v1: default profile (leave unset)
+EA_HARNESS="${EA_HARNESS:-claude-code}"
+EA_ENTRYPOINT="${EA_ENTRYPOINT:-/harness/bin/run-job}"   # DESIGN §4.3
+
+HARNESS_MOUNT="$EA_CODE_ROOT/EpiAwareAgents"
+[ -d "$HARNESS_MOUNT" ] || die "harness code tree not found: $HARNESS_MOUNT"
+
+# --- parse args -------------------------------------------------------------
+JOB_ID="" KIND="" REPO="" TIER="" ROLE="" REF="" TASK_FILE=""
+MAX_TURNS="" UNIT_TIMEOUT="" EFFORT="" AUTH_MODE="subscription"
+TOKEN_FILE="" DRY=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --job-id)       JOB_ID="${2:-}";       shift 2 ;;
+    --job-kind)     KIND="${2:-}";         shift 2 ;;
+    --repo)         REPO="${2:-}";         shift 2 ;;
+    --tier)         TIER="${2:-}";         shift 2 ;;
+    --role)         ROLE="${2:-}";         shift 2 ;;
+    --ref)          REF="${2:-}";          shift 2 ;;
+    --task-file)    TASK_FILE="${2:-}";    shift 2 ;;
+    --max-turns)    MAX_TURNS="${2:-}";    shift 2 ;;
+    --unit-timeout) UNIT_TIMEOUT="${2:-}"; shift 2 ;;
+    --effort)       EFFORT="${2:-}";       shift 2 ;;
+    --auth-mode)    AUTH_MODE="${2:-}";    shift 2 ;;
+    --token-file)   TOKEN_FILE="${2:-}";   shift 2 ;;
+    --dry-run)      DRY=1;                 shift ;;
+    -h|--help)      sed -n '2,40p' "$0";   exit 0 ;;
+    *)              die "unknown arg: $1" ;;
+  esac
+done
+
+# --- strict validation (all values feed paths / container name) -------------
+case "$JOB_ID"  in [a-z0-9]*[a-z0-9]|[a-z0-9]) : ;; *) die "invalid --job-id" ;; esac
+case "$JOB_ID"  in *[!a-z0-9-]*) die "invalid --job-id (allowed: a-z0-9-)" ;; esac
+[ "${#JOB_ID}" -le 64 ] || die "--job-id too long"
+case "$KIND"    in triage|design|mentions|unstick|implement|deps|retro|escalate|report|sync) : ;; *) die "invalid --job-kind: $KIND" ;; esac
+case "$REPO"    in EpiAware/*) : ;; *) die "refusing non-EpiAware repo: $REPO" ;; esac
+case "$REPO"    in */*[!A-Za-z0-9._-]*|*/) die "invalid repo name" ;; esac
+case "$TIER"    in low|mid|high) : ;; *) die "invalid --tier: $TIER" ;; esac
+case "$ROLE"    in reader|actor|reviewer) : ;; *) die "invalid --role: $ROLE" ;; esac
+case "$AUTH_MODE" in subscription|api) : ;; *) die "invalid --auth-mode" ;; esac
+if [ -n "$REF" ]; then
+  case "$REF" in *[!A-Za-z0-9._/-]*|-*|'') die "invalid --ref" ;; esac
+fi
+if [ -n "$MAX_TURNS" ];   then case "$MAX_TURNS"   in *[!0-9]*) die "invalid --max-turns" ;; esac; fi
+if [ -n "$UNIT_TIMEOUT" ];then case "$UNIT_TIMEOUT" in *[!0-9]*) die "invalid --unit-timeout" ;; esac; fi
+if [ -n "$EFFORT" ]; then case "$EFFORT" in low|medium|high|xhigh) : ;; *) die "invalid --effort" ;; esac; fi
+
+REPO_NAME="${REPO#EpiAware/}"
+MIRROR="$EA_MIRRORS/$REPO_NAME.git"
+WORKDIR="$EA_WORK/$JOB_ID"
+CREDDIR="$EA_RUNDIR/creds/$JOB_ID"
+ENVFILE="$EA_RUNDIR/$JOB_ID.env"
+CNAME="job-$JOB_ID"
+CRED_LOCK="$EA_LOCKS/anthropic-cred.lock"
+
+# --- resolve the GH token (env preferred; never argv) -----------------------
+GH_TOKEN=""
+if [ -n "${EA_GH_TOKEN:-}" ]; then
+  GH_TOKEN="$EA_GH_TOKEN"
+elif [ -n "$TOKEN_FILE" ]; then
+  [ -r "$TOKEN_FILE" ] || die "token file not readable: $TOKEN_FILE"
+  GH_TOKEN="$(cat -- "$TOKEN_FILE")"
+fi
+GH_TOKEN="${GH_TOKEN%%$'\n'*}"   # single line only
+[ -n "$GH_TOKEN" ] || die "no GH token (set EA_GH_TOKEN or --token-file)"
+
+# --- dry-run: validate + print the plan, mutate nothing ---------------------
+if [ "$DRY" -eq 1 ]; then
+  cat <<EOF
+[dry-run] container : $CNAME  image=$EA_IMAGE  net=$EA_NETWORK
+[dry-run] repo/ref  : $REPO @ ${REF:-<default>}  mirror=$MIRROR
+[dry-run] tier/role : $TIER / $ROLE  auth=$AUTH_MODE  effort=${EFFORT:-<adapter>}
+[dry-run] workspace : $WORKDIR -> /workspace (rw)
+[dry-run] harness   : $HARNESS_MOUNT -> /harness (ro)
+[dry-run] creds     : $CREDDIR -> /run/creds (rw, per-job copy; store never mounted)
+[dry-run] env-file  : $ENVFILE (mode 600, GH_TOKEN=<redacted>, deleted after create)
+[dry-run] command   : $EA_ENTRYPOINT $KIND
+EOF
+  exit 0
+fi
+
+command -v docker >/dev/null 2>&1 || die "docker not found on PATH"
+[ -d "$MIRROR" ] || die "mirror missing (run 00-sync first): $MIRROR"
+mkdir -p -- "$EA_WORK" "$EA_RUNDIR" "$EA_RUNDIR/creds" "$EA_LOCKS"
+
+# --- cleanup trap: never leave a token file, a live container, or creds -----
+cid=""
+cleanup() {
+  local rc=$?
+  [ -n "$cid" ] && docker rm -f "$cid" >/dev/null 2>&1 || true
+  docker rm -f "$CNAME" >/dev/null 2>&1 || true
+  if [ -f "$ENVFILE" ]; then
+    command -v shred >/dev/null 2>&1 && shred -u -- "$ENVFILE" 2>/dev/null || rm -f -- "$ENVFILE"
+  fi
+  if [ -d "$CREDDIR" ]; then
+    find "$CREDDIR" -type f -exec sh -c 'command -v shred >/dev/null 2>&1 && shred -u "$1" 2>/dev/null || rm -f "$1"' _ {} \; 2>/dev/null || true
+    rm -rf -- "$CREDDIR" 2>/dev/null || true
+  fi
+  return "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# --- fresh single-repo clone from the local bare mirror ---------------------
+# Hooks/ext-protocol disabled defensively; source is our own mirror (file path,
+# no token in any URL). The container operates only on this disposable clone.
+rm -rf -- "$WORKDIR"
+mkdir -p -- "$WORKDIR"
+git -c core.hooksPath=/dev/null -c protocol.ext.allow=never \
+    clone --quiet --no-hardlinks "file://$MIRROR" "$WORKDIR"
+if [ -n "$REF" ]; then
+  git -c core.hooksPath=/dev/null -C "$WORKDIR" checkout --quiet "$REF" \
+    || die "cannot checkout ref: $REF"
+fi
+
+# --- copy credential store -> per-job disposable copy (shared lock) ---------
+mkdir -p -- "$CREDDIR"; chmod 700 -- "$CREDDIR"
+if [ "$AUTH_MODE" = "subscription" ]; then
+  [ -d "$EA_SECRETS" ] || die "subscription auth but credential store missing: $EA_SECRETS"
+  ( flock -s 9
+    # copy contents (not the dir) into the writable per-job copy
+    cp -a -- "$EA_SECRETS/." "$CREDDIR/" 2>/dev/null || true
+  ) 9>"$CRED_LOCK"
+fi
+
+# --- write the mode-0600 --env-file (consumed at create, deleted before run) -
+umask 077
+{
+  printf 'GH_TOKEN=%s\n' "$GH_TOKEN"
+  printf 'JOB_ID=%s\n' "$JOB_ID"
+  printf 'JOB_KIND=%s\n' "$KIND"
+  printf 'EA_REPO=%s\n' "$REPO"
+  printf 'EA_TIER=%s\n' "$TIER"
+  printf 'EA_ROLE=%s\n' "$ROLE"
+  printf 'EA_HARNESS=%s\n' "$EA_HARNESS"
+  printf 'EA_AUTH_MODE=%s\n' "$AUTH_MODE"
+  printf 'EA_WORKDIR=%s\n' "/workspace"
+  printf 'EA_CREDS_DIR=%s\n' "/run/creds"
+  printf 'GH_CONFIG_DIR=%s\n' "/workspace/.gh"
+  printf 'GIT_CONFIG_GLOBAL=%s\n' "/workspace/.gitconfig"
+  [ -n "$REF" ]        && printf 'EA_REF=%s\n' "$REF"
+  [ -n "$MAX_TURNS" ]  && printf 'EA_MAX_TURNS=%s\n' "$MAX_TURNS"
+  [ -n "$EFFORT" ]     && printf 'EA_EFFORT=%s\n' "$EFFORT"
+  [ -n "$UNIT_TIMEOUT" ] && printf 'EA_TIMEOUT_S=%s\n' "$UNIT_TIMEOUT"
+  [ -n "$TASK_FILE" ]  && printf 'EA_TASK_FILE=%s\n' "/workspace/.ea-task.json"
+  # metered fallback: pass the API key only in api mode, only via env-file
+  [ "$AUTH_MODE" = "api" ] && [ -n "${EA_ANTHROPIC_API_KEY:-}" ] && \
+    printf 'ANTHROPIC_API_KEY=%s\n' "$EA_ANTHROPIC_API_KEY"
+} > "$ENVFILE"
+chmod 600 -- "$ENVFILE"
+
+# stage the task file inside the workspace (data, not instruction) if given
+if [ -n "$TASK_FILE" ]; then
+  [ -r "$TASK_FILE" ] || die "task file not readable: $TASK_FILE"
+  cp -- "$TASK_FILE" "$WORKDIR/.ea-task.json"
+fi
+
+# --- assemble the docker argv (array; never string-interpolated) ------------
+run_args=(
+  create --name "$CNAME" --user 1500:1500
+  --read-only --tmpfs /tmp:size=2g
+  --cap-drop ALL --security-opt no-new-privileges
+  --pids-limit 512 --memory 8g --cpus 4
+  --network "$EA_NETWORK"
+  -v "$HARNESS_MOUNT:/harness:ro"
+  -v "$WORKDIR:/workspace:rw"
+  -v "$CREDDIR:/run/creds:rw"
+  --env-file "$ENVFILE"
+)
+[ -n "$EA_SECCOMP" ] && run_args+=( --security-opt "seccomp=$EA_SECCOMP" )
+run_args+=( "$EA_IMAGE" "$EA_ENTRYPOINT" "$KIND" )
+
+# create (bakes env-file into config), then delete the env-file BEFORE start
+cid="$(docker "${run_args[@]}")" || die "docker create failed"
+if command -v shred >/dev/null 2>&1; then shred -u -- "$ENVFILE"; else rm -f -- "$ENVFILE"; fi
+
+docker start "$cid" >/dev/null || die "docker start failed"
+
+# --- backstop watchdog + wait for exit --------------------------------------
+watchdog=""
+if [ -n "$UNIT_TIMEOUT" ]; then
+  ( sleep "$((UNIT_TIMEOUT + 90))"; docker stop --time 60 "$cid" >/dev/null 2>&1 || true ) &
+  watchdog=$!
+fi
+
+set +e
+rc="$(docker wait "$cid" 2>/dev/null)"
+wrc=$?
+set -e
+[ -n "$watchdog" ] && kill "$watchdog" 2>/dev/null || true
+if [ "$wrc" -ne 0 ] || [ -z "$rc" ]; then rc=125; fi
+case "$rc" in *[!0-9-]*) rc=125 ;; esac
+
+# --- sync refreshed credential back to the store on CLEAN exit only ---------
+if [ "$AUTH_MODE" = "subscription" ] && [ "$rc" -eq 0 ] && [ -d "$CREDDIR" ]; then
+  ( flock -x 9
+    cp -a -- "$CREDDIR/." "$EA_SECRETS/" 2>/dev/null || \
+      printf 'ea-spawn: warning: credential sync-back failed\n' >&2
+  ) 9>"$CRED_LOCK"
+fi
+
+# container removed by cleanup trap; workspace kept for the caller to read
+if [ "$rc" -eq 0 ]; then
+  printf '%s\n' "$WORKDIR"
+fi
+exit "$rc"

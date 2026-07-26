@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "status": "ok",
+  "summary": "Triaged 2 open issues; applied difficulty labels. Silent, no comments.",
+  "artifacts": [],
+  "changed_files": [],
+  "events": [
+    { "type": "issue_triaged", "repo": "EpiAware/EpiNow2", "number": 811 },
+    { "type": "label_applied", "repo": "EpiAware/EpiNow2", "number": 811, "label": "difficulty:easy" },
+    { "type": "issue_triaged", "repo": "EpiAware/EpiNow2", "number": 812 },
+    { "type": "label_applied", "repo": "EpiAware/EpiNow2", "number": 812, "label": "difficulty:medium" }
+  ],
+  "usage": {
+    "tier": "low",
+    "model": "mock",
+    "auth_mode": "subscription",
+    "input_tokens": 5400,
+    "output_tokens": 90,
+    "cache_read_tokens": 0,
+    "num_turns": 3,
+    "duration_s": 6.4,
+    "api_equiv_usd": 0.01,
+    "is_error": false,
+    "session_id": "mock-triage"
+  }
+}

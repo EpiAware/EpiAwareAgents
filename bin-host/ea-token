@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# ea-token — the GitHub App token broker (DESIGN §3.2, §3.3, PAIN-POINTS P2).
+#
+# HOST-ONLY. Installed into the ROOT-OWNED tree (/opt/epiaware-agent/…) and run
+# as the single, absolute-path, no-wildcard sudo target the agent user is
+# granted. It is deliberately self-contained (stdlib + openssl only): the broker
+# is a trust boundary, so its dependency surface is kept auditable and small.
+#
+# What it does, and nothing else:
+#   1. Refuse any repo not matching '^EpiAware/' (fail closed).
+#   2. Read the App private key from a ROOT-OWNED placeholder path
+#      (/etc/epiaware-agent/app-key.pem, root:root 0400) — never invented here.
+#   3. Build a short (<=10 min) App JWT, signed RS256 via openssl.
+#   4. Look up the installation for the repo, then mint a 1-hour installation
+#      token scoped to that ONE repo, with permissions = the INTERSECTION of the
+#      job-kind ceiling and the repo-tier ceiling (DESIGN §3.2).
+#   5. Print the token to STDOUT ONLY — never to a logfile, never on argv.
+#   6. Append an audit record of the MINT (repo, perms, job-id, job-kind,
+#      installation id, expiry) to the host-only audit log — WITHOUT the token.
+#
+# Because the code and the key both live in a tree the agent cannot write, the
+# classic writable-sudo-target privesc is closed (PAIN-POINTS P2). The agent can
+# only ASK for a token; it can never widen what a mint grants.
+#
+# Usage:
+#   ea-token --repo EpiAware/<repo> --job-kind KIND --job-id ID [--dry-run]
+# Env / config (all optional; documented placeholders):
+#   EA_APP_ID            GitHub App id            (default: placeholder, refuses to mint)
+#   EA_APP_KEY_PATH      App private key path     (default: /etc/epiaware-agent/app-key.pem)
+#   EA_CODE_ROOT         root-owned code tree     (to read policy/repos.yaml for the tier)
+#   EA_GH_API_BASE       API base                 (default: https://api.github.com)
+#   EA_AUDIT_LOG / EA_ROOT   audit log location   (DESIGN §2.4, §4.9)
+#   EA_REPORTS_REPO      reports repo name        (default: EpiAware/EpiAwareAgentReports)
+# Exit: 0 minted (token on stdout) / 2 usage / 3 refused (policy) / 4 mint error.
+
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+API_BASE = os.environ.get("EA_GH_API_BASE", "https://api.github.com")
+API_VERSION = "2022-11-28"
+APP_KEY_PATH = os.environ.get("EA_APP_KEY_PATH", "/etc/epiaware-agent/app-key.pem")
+REPORTS_REPO = os.environ.get("EA_REPORTS_REPO", "EpiAware/EpiAwareAgentReports")
+APP_ID_PLACEHOLDER = "REPLACE_WITH_GITHUB_APP_ID"
+
+REPO_RE = re.compile(r"^EpiAware/[A-Za-z0-9._-]+$")
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+# permission levels for the intersection: higher wins tighter (min is taken).
+_LEVEL = {"none": 0, "read": 1, "write": 2}
+_NAME = {0: None, 1: "read", 2: "write"}
+
+# Per-job-kind ceilings (DESIGN §3.2 table). The MOST a job of this kind may
+# ever receive, before the repo-tier ceiling narrows it further.
+JOB_CEILING = {
+    "triage":    {"issues": "write", "contents": "read"},
+    "design":    {"issues": "write", "contents": "read"},
+    # mentions actor: max envelope; the actor's tool profile narrows in practice.
+    "mentions":  {"contents": "write", "pull_requests": "write", "issues": "write"},
+    "implement": {"contents": "write", "pull_requests": "write", "issues": "write",
+                  "checks": "read", "actions": "read"},
+    "unstick":   {"contents": "write", "pull_requests": "write", "issues": "write",
+                  "checks": "read", "actions": "read"},
+    "deps":      {"contents": "write", "pull_requests": "write", "issues": "write",
+                  "checks": "read", "actions": "read"},
+    "retro":     {"issues": "write", "contents": "read"},
+    "report":    {"contents": "write"},           # reports repo ONLY (checked below)
+    "sync":      {"contents": "read"},            # mirror fetch / reader
+    "mirror":    {"contents": "read"},
+    "reader":    {"contents": "read"},
+}
+
+# Per-repo-tier ceilings. The tier is read from policy/repos.yaml in the
+# ROOT-OWNED tree (trustworthy); unknown/unreadable => 'triage' (fail closed).
+TIER_CEILING = {
+    "write":  {"contents": "write", "pull_requests": "write", "issues": "write",
+               "checks": "read", "actions": "read"},
+    "triage": {"issues": "write", "contents": "read"},
+    # the reports repo carries its own contents:write ceiling for the report job.
+    "reports": {"contents": "write", "issues": "write"},
+}
+
+
+def die(msg, code):
+    sys.stderr.write("ea-token: %s\n" % msg)
+    sys.exit(code)
+
+
+# --- audit (host-only; NEVER the token) -------------------------------------
+
+def audit(record):
+    path = os.environ.get("EA_AUDIT_LOG")
+    if not path:
+        root = os.environ.get("EA_ROOT")
+        if not root:
+            return
+        month = time.strftime("%Y-%m", time.gmtime())
+        path = os.path.join(root, "logs", "audit-%s.jsonl" % month)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        record = dict(record)
+        record.setdefault("ts", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError as e:
+        sys.stderr.write("ea-token: warning: audit write failed: %s\n" % e)
+
+
+# --- repo tier lookup from the root-owned policy/repos.yaml ------------------
+
+def lookup_tier(repo):
+    """Return the tier string for a repo from policy/repos.yaml, or None.
+
+    Minimal, dependency-free scan of the trusted (root-owned) policy file. The
+    expected shape (documented for the policy builder) is a list of repo
+    entries each carrying a 'name'/'repo' and a 'tier'; either block or inline.
+    Anything ambiguous returns None so the caller fails closed to 'triage'.
+    """
+    code_root = os.environ.get("EA_CODE_ROOT")
+    if not code_root:
+        return None
+    path = os.path.join(code_root, "EpiAwareAgents", "policy", "repos.yaml")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return None
+
+    name_re = re.compile(r"""(?:name|repo)\s*:\s*["']?([A-Za-z0-9._/-]+)["']?""")
+    tier_re = re.compile(r"""tier\s*:\s*["']?([A-Za-z]+)["']?""")
+    inline_re = re.compile(
+        r"""(?:name|repo)\s*:\s*["']?%s["']?.*?tier\s*:\s*["']?([A-Za-z]+)"""
+        % re.escape(repo)
+    )
+
+    # Pass 1: same-line (inline flow) match.
+    for ln in lines:
+        m = inline_re.search(ln)
+        if m:
+            return m.group(1).lower()
+
+    # Pass 2: block form — track the current repo name, capture its tier.
+    current = None
+    for ln in lines:
+        nm = name_re.search(ln)
+        if nm:
+            current = nm.group(1)
+            continue
+        if current == repo:
+            tm = tier_re.search(ln)
+            if tm:
+                return tm.group(1).lower()
+    return None
+
+
+# --- permission intersection (DESIGN §3.2) ----------------------------------
+
+def intersect(job_perms, tier_perms):
+    out = {}
+    for perm, want in job_perms.items():
+        have = tier_perms.get(perm, "none")
+        lvl = min(_LEVEL[want], _LEVEL.get(have, 0))
+        name = _NAME[lvl]
+        if name is not None:
+            out[perm] = name
+    return out
+
+
+# --- JWT (RS256 via openssl) ------------------------------------------------
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+
+def build_jwt(app_id, key_path):
+    now = int(time.time())
+    header = {"alg": "RS256", "typ": "JWT"}
+    # 60s back-dated for clock skew; 9-minute life stays under GitHub's 10-min cap.
+    payload = {"iat": now - 60, "exp": now + 540, "iss": str(app_id)}
+    signing_input = (
+        b64url(json.dumps(header, separators=(",", ":")).encode())
+        + b"."
+        + b64url(json.dumps(payload, separators=(",", ":")).encode())
+    )
+    try:
+        with open(key_path, "rb"):
+            pass
+    except OSError as e:
+        die("cannot read App key at %s (%s) — install it root:root 0400" % (key_path, e), 4)
+    try:
+        proc = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", key_path],
+            input=signing_input, capture_output=True, check=True,
+        )
+    except FileNotFoundError:
+        die("openssl not found on PATH (required to sign the App JWT)", 4)
+    except subprocess.CalledProcessError as e:
+        die("openssl signing failed: %s" % e.stderr.decode("utf-8", "replace").strip(), 4)
+    signature = b64url(proc.stdout)
+    return (signing_input + b"." + signature).decode("ascii")
+
+
+# --- GitHub App API calls ---------------------------------------------------
+
+def _api(method, path, jwt=None, body=None):
+    url = API_BASE + path
+    hdrs = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": API_VERSION,
+        "User-Agent": "epiaware-agent/ea-token",
+    }
+    if jwt:
+        hdrs["Authorization"] = "Bearer " + jwt
+    data = json.dumps(body).encode() if body is not None else None
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method)
+    for k, v in hdrs.items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.getcode(), json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = json.loads(e.read().decode("utf-8")).get("message", "")
+        except Exception:
+            pass
+        die("GitHub API %s %s -> %d %s" % (method, path, e.code, detail), 4)
+    except (urllib.error.URLError, OSError) as e:
+        die("GitHub API transport error: %s" % e, 4)
+
+
+def installation_id(jwt, repo):
+    owner, name = repo.split("/", 1)
+    _, data = _api("GET", "/repos/%s/%s/installation" % (owner, name), jwt=jwt)
+    return data["id"]
+
+
+def mint_token(jwt, inst_id, repo_name, permissions):
+    body = {"repositories": [repo_name], "permissions": permissions}
+    _, data = _api("POST", "/app/installations/%d/access_tokens" % inst_id,
+                   jwt=jwt, body=body)
+    return data
+
+
+# --- main -------------------------------------------------------------------
+
+def parse_args(argv):
+    repo = kind = job_id = None
+    dry = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--repo":
+            i += 1; repo = argv[i] if i < len(argv) else None
+        elif a == "--job-kind":
+            i += 1; kind = argv[i] if i < len(argv) else None
+        elif a == "--job-id":
+            i += 1; job_id = argv[i] if i < len(argv) else None
+        elif a == "--dry-run":
+            dry = True
+        elif a in ("-h", "--help"):
+            sys.stderr.write(__doc__ or "")
+            sys.exit(0)
+        else:
+            die("unknown arg: %s" % a, 2)
+        i += 1
+    return repo, kind, job_id, dry
+
+
+def main(argv):
+    repo, kind, job_id, dry = parse_args(argv)
+    if not repo or not kind or not job_id:
+        die("need --repo, --job-kind and --job-id", 2)
+
+    # 1. hard policy gates (fail closed)
+    if not REPO_RE.match(repo):
+        die("refusing repo %r (must match ^EpiAware/)" % repo, 3)
+    if not JOB_ID_RE.match(job_id):
+        die("invalid --job-id (allowed: A-Za-z0-9._- , <=64)", 2)
+    if kind not in JOB_CEILING:
+        die("unknown --job-kind: %r" % kind, 3)
+
+    repo_name = repo.split("/", 1)[1]
+
+    # 2. resolve the repo tier (report job is pinned to the reports repo).
+    if kind == "report":
+        if repo != REPORTS_REPO:
+            die("report tokens are scoped to %s only, not %s" % (REPORTS_REPO, repo), 3)
+        tier = "reports"
+    else:
+        if repo == REPORTS_REPO:
+            die("only the report job may mint against %s" % REPORTS_REPO, 3)
+        tier = lookup_tier(repo)
+        if tier not in TIER_CEILING:
+            # fail closed: unknown repo/tier gets the most restrictive envelope.
+            sys.stderr.write(
+                "ea-token: warning: no tier for %s in repos.yaml; failing closed to 'triage'\n"
+                % repo
+            )
+            tier = "triage"
+
+    # 3. compute the minted permission set = intersection.
+    permissions = intersect(JOB_CEILING[kind], TIER_CEILING[tier])
+    if not permissions:
+        die("intersection of job %r and tier %r grants nothing" % (kind, tier), 3)
+
+    if dry:
+        sys.stdout.write(json.dumps({
+            "repo": repo, "job_kind": kind, "job_id": job_id, "tier": tier,
+            "permissions": permissions, "scope": [repo_name],
+        }, indent=2) + "\n")
+        return 0
+
+    # 4. build the App JWT and mint the 1-hour installation token.
+    app_id = os.environ.get("EA_APP_ID", APP_ID_PLACEHOLDER)
+    if app_id == APP_ID_PLACEHOLDER or not app_id:
+        die("EA_APP_ID is not configured (set it to the GitHub App id)", 4)
+
+    jwt = build_jwt(app_id, APP_KEY_PATH)
+    inst_id = installation_id(jwt, repo)
+    minted = mint_token(jwt, inst_id, repo_name, permissions)
+    token = minted.get("token")
+    if not token:
+        die("mint returned no token", 4)
+
+    # 5. audit the mint — repo, perms, job-id, expiry; NEVER the token.
+    audit({
+        "kind": "token_mint",
+        "repo": repo,
+        "repo_scope": [repo_name],
+        "job_kind": kind,
+        "job_id": job_id,
+        "tier": tier,
+        "installation_id": inst_id,
+        "permissions": minted.get("permissions", permissions),
+        "expires_at": minted.get("expires_at"),
+    })
+
+    # 6. token to STDOUT ONLY.
+    sys.stdout.write(token)
+    if sys.stdout.isatty():
+        sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

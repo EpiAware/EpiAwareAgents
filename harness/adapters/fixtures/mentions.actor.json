@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "status": "ok",
+  "summary": "Handled an authorized @epiaware-agent mention; posted a status comment.",
+  "artifacts": [
+    { "kind": "comment", "url": "https://github.com/EpiAware/EpiNow2/issues/812#issuecomment-0000000000", "note": "edited-in-place status comment" }
+  ],
+  "changed_files": [],
+  "events": [
+    { "type": "mention_handled", "repo": "EpiAware/EpiNow2", "number": 812 },
+    { "type": "comment_posted", "repo": "EpiAware/EpiNow2", "number": 812 }
+  ],
+  "usage": {
+    "tier": "mid",
+    "model": "mock",
+    "auth_mode": "subscription",
+    "input_tokens": 8800,
+    "output_tokens": 240,
+    "cache_read_tokens": 0,
+    "num_turns": 5,
+    "duration_s": 18.2,
+    "api_equiv_usd": 0.03,
+    "is_error": false,
+    "session_id": "mock-mention"
+  }
+}

@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+# gh-write — the GitHub mutation mediator (DESIGN §4.6, PAIN-POINTS P12).
+#
+# HOST-ONLY, root-owned tree. EVERY GitHub mutation — not just pushes — flows
+# through here, so the deny-list and caps are enforced by CODE, never by a
+# model. In-container `issues:write` otherwise lets an injected agent close
+# issues, lock threads, and edit/delete OTHER users' comments; the byte-level
+# push guard never sees any of that. This mediator is that missing chokepoint.
+#
+# DENY (always; anything not explicitly allowed also fails closed):
+#   issue.close, issue.lock/unlock, comment.delete, editing a comment NOT
+#   authored by the bot, and ALL merge / auto-merge / approve verbs.
+# ALLOW:
+#   label apply/remove within the ea:* namespace + a configured human-label set,
+#   bot-own-comment create/edit, reaction add, PR open/update (never to closed).
+#
+# Caps come from policy/caps.yaml (DESIGN §4.6); a cap hit is a clean stop, never
+# a silent overflow. Counters are host-side, per-day, flock-guarded, and both
+# the cap check AND the mutation happen under the same lock, so two concurrent
+# jobs cannot both slip past the same cap edge.
+#
+# The GH token is read from env EA_GH_TOKEN (never argv). Mutations go through
+# lib/gh_api so Retry-After / >=2s serialisation / rate-limit logging apply.
+#
+# Usage:
+#   gh-write VERB --json '{...}'      [--repo R] [--job-id J] [--requester ID] [--dry-run]
+#   echo '{"verb":"...","...":...}' | gh-write --stdin-json [context flags]
+# Exit: 0 done / 2 usage / 3 cap hit / 4 denied (policy) / 5 API error.
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+
+# import the shared read/mutate wrapper from the sibling lib/ tree. The file is
+# named lib/gh_api (no .py extension, per DESIGN §2.2), so load it by path.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+try:
+    import importlib.util as _ilu
+    from importlib.machinery import SourceFileLoader as _SFL
+    _path = os.path.join(_REPO_ROOT, "lib", "gh_api")
+    _loader = _SFL("gh_api", _path)
+    _spec = _ilu.spec_from_loader("gh_api", _loader)
+    gh_api = _ilu.module_from_spec(_spec)
+    _loader.exec_module(gh_api)
+except (ImportError, OSError, AttributeError) as e:  # pragma: no cover
+    sys.stderr.write("gh-write: cannot load lib/gh_api: %s\n" % e)
+    sys.exit(2)
+
+BOT_LOGIN = os.environ.get("EA_BOT_LOGIN", "epiaware-agent[bot]")
+BOT_MARKER_RE = re.compile(r"<!--\s*ea:m\b")
+LABEL_RE = re.compile(r"^[A-Za-z0-9 :._/-]{1,50}$")
+REPO_RE = re.compile(r"^EpiAware/[A-Za-z0-9._-]+$")
+REACTIONS = {"+1", "-1", "laugh", "confused", "heart", "hooray", "rocket", "eyes"}
+
+# verbs explicitly refused — named so refusals are precise and auditable, even
+# where they also fall under the fail-closed default.
+DENY_VERBS = {
+    "issue.close", "issue.open", "issue.lock", "issue.unlock",
+    "comment.delete", "pr.merge", "pr.close", "pr.enable_auto_merge",
+    "pr.disable_auto_merge", "pr.approve", "review.approve", "review.submit",
+}
+ALLOW_VERBS = {
+    "label.add", "label.remove", "comment.create", "comment.edit",
+    "reaction.add", "pr.open", "pr.update",
+}
+
+# built-in human-facing labels allowed alongside the whole ea:* namespace
+# (DESIGN §5.1). policy/labels.yaml may widen this; ea:* is always allowed.
+DEFAULT_HUMAN_LABELS = {
+    "difficulty:easy", "difficulty:medium", "difficulty:hard", "code-owner-review",
+}
+
+# built-in caps mirror DESIGN §4.6 exactly; policy/caps.yaml overrides them.
+DEFAULT_CAPS = {
+    "per_night": {"prs_opened": 4, "issues_commented": 20,
+                  "labels_applied": 100, "issue_state_changes": 0},
+    "per_repo_per_night": {"prs_opened": 2},
+    "per_job": {"comments": 5, "api_writes": 50, "wallclock_minutes": 45},
+    "mentions": {"jobs_per_day": 10, "per_requester_per_day": 3},
+}
+
+
+class Denied(Exception):
+    pass
+
+
+class CapHit(Exception):
+    pass
+
+
+def die(msg, code):
+    sys.stderr.write("gh-write: %s\n" % msg)
+    sys.exit(code)
+
+
+# --- minimal YAML subset loader (no third-party dep required) ---------------
+
+def _scalar(v):
+    v = v.strip()
+    if v in ("", "~", "null"):
+        return None
+    if len(v) >= 2 and (v[0], v[-1]) in (('"', '"'), ("'", "'")):
+        return v[1:-1]
+    if v in ("true", "True"):
+        return True
+    if v in ("false", "False"):
+        return False
+    try:
+        return int(v)
+    except ValueError:
+        try:
+            return float(v)
+        except ValueError:
+            return v
+
+
+def _flow_map(s):
+    out = {}
+    s = s.strip().lstrip("{").rstrip("}")
+    if not s.strip():
+        return out
+    for part in s.split(","):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip()] = _scalar(v)
+    return out
+
+
+def load_yaml_caps(path):
+    """Load caps.yaml. Uses PyYAML if present, else a small block/flow parser
+    for the documented shape; on any failure returns the DESIGN defaults."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return DEFAULT_CAPS
+    try:
+        import yaml  # optional; not a hard dependency
+        data = yaml.safe_load(text)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    data, cur = {}, None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw.startswith(" "):
+            if ":" not in raw:
+                continue
+            key, rest = raw.split(":", 1)
+            key, rest = key.strip(), rest.strip()
+            if rest.startswith("{"):
+                data[key] = _flow_map(rest); cur = None
+            elif rest:
+                data[key] = _scalar(rest); cur = None
+            else:
+                data[key] = {}; cur = key
+        elif cur is not None and ":" in raw:
+            k, v = raw.strip().split(":", 1)
+            data[cur][k.strip()] = _scalar(v)
+    return data or DEFAULT_CAPS
+
+
+def load_label_allowlist():
+    allowed = set(DEFAULT_HUMAN_LABELS)
+    path = os.path.join(_REPO_ROOT, "policy", "labels.yaml")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for ln in fh:
+                token = ln.strip().lstrip("-").strip().strip("\"'")
+                if LABEL_RE.match(token) and (":" in token or token in DEFAULT_HUMAN_LABELS):
+                    allowed.add(token)
+    except OSError:
+        pass
+    return allowed
+
+
+def caps_get(caps, group, key, default=0):
+    g = caps.get(group)
+    if isinstance(g, dict) and isinstance(g.get(key), (int, float)):
+        return g[key]
+    return DEFAULT_CAPS.get(group, {}).get(key, default)
+
+
+# --- per-day counter store (flock-guarded) ----------------------------------
+
+def _counter_path():
+    root = os.environ.get("EA_ROOT")
+    base = os.path.join(root, "state", "caps") if root else \
+        os.path.join(os.environ.get("TMPDIR", "/tmp"), "ea-caps")
+    os.makedirs(base, exist_ok=True)
+    return os.path.join(base, time.strftime("%Y-%m-%d") + ".json")
+
+
+def with_counters(fn):
+    """Run fn(counters) under an exclusive lock; persist on clean return."""
+    import fcntl
+    path = _counter_path()
+    with open(path + ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                counters = json.load(fh)
+        except (OSError, ValueError):
+            counters = {}
+        result = fn(counters)          # may raise CapHit before mutating
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(counters, fh)
+        os.replace(tmp, path)
+        return result
+
+
+# --- token / API ------------------------------------------------------------
+
+def _token():
+    tok = os.environ.get("EA_GH_TOKEN") or os.environ.get("GH_TOKEN")
+    if not tok:
+        die("EA_GH_TOKEN not set", 2)
+    return tok
+
+
+def api(method, path, body=None):
+    status, _, data = gh_api.request(method, path, token=_token(), body=body, mutation=True)
+    if not (200 <= status < 300):
+        msg = data.get("message", "") if isinstance(data, dict) else ""
+        raise RuntimeError("GitHub %s %s -> %d %s" % (method, path, status, msg))
+    return data
+
+
+def api_get(path):
+    status, _, data = gh_api.request("GET", path, token=_token(), mutation=False)
+    if not (200 <= status < 300):
+        raise RuntimeError("GitHub GET %s -> %d" % (path, status))
+    return data
+
+
+# --- validation helpers -----------------------------------------------------
+
+def require(payload, *keys):
+    for k in keys:
+        if payload.get(k) in (None, ""):
+            raise Denied("verb requires field %r" % k)
+
+
+def validate_label(label, allowlist):
+    if not isinstance(label, str) or not LABEL_RE.match(label):
+        raise Denied("invalid label: %r" % label)
+    if label.startswith("ea:") or label in allowlist:
+        return
+    raise Denied("label %r not in ea:* namespace or the configured set" % label)
+
+
+def redact_body(text):
+    """Run bin/redact-outbound over an outbound body (DESIGN §4.7); refuse on
+    match — a mediated comment/PR body must not leak a secret."""
+    redact = os.path.join(_REPO_ROOT, "bin", "redact-outbound")
+    if not os.path.exists(redact):
+        return text
+    proc = subprocess.run([redact], input=text.encode("utf-8"), capture_output=True)
+    if proc.returncode != 0:
+        raise Denied("redact-outbound blocked an outbound body: %s"
+                     % proc.stderr.decode("utf-8", "replace").strip())
+    return text
+
+
+def assert_bot_owned(repo, comment_id):
+    owner, name = repo.split("/", 1)
+    data = api_get("/repos/%s/%s/issues/comments/%s" % (owner, name, comment_id))
+    login = (data.get("user") or {}).get("login", "")
+    body = data.get("body") or ""
+    if login != BOT_LOGIN and not BOT_MARKER_RE.search(body):
+        raise Denied("refusing to edit a comment not authored by the bot (author=%r)" % login)
+
+
+# --- planning: validate + compute charges + build the action, no mutation ---
+
+def plan_verb(verb, payload, ctx, caps, allowlist):
+    """Return {"charges": [(scope,key,n)], "action": (method, path, body)}.
+
+    Performs only read-only GETs (comment ownership). Raises Denied on policy.
+    The caller applies charges and executes the action under the counter lock.
+    """
+    repo = ctx["repo"]
+    owner, name = repo.split("/", 1)
+
+    if verb in DENY_VERBS:
+        raise Denied("verb %r is denied by policy (DESIGN §4.6)" % verb)
+    if verb not in ALLOW_VERBS:
+        raise Denied("verb %r is not in the allow-list (fail closed)" % verb)
+
+    charges = []
+
+    if verb == "label.add":
+        require(payload, "number")
+        num = int(payload["number"])
+        labels = payload.get("labels") or ([payload["label"]] if payload.get("label") else [])
+        if not labels:
+            raise Denied("label.add needs labels[] or label")
+        for lb in labels:
+            validate_label(lb, allowlist)
+        charges.append(("night", "labels_applied", len(labels)))
+        return {"charges": charges,
+                "action": ("POST", "/repos/%s/%s/issues/%d/labels" % (owner, name, num),
+                           {"labels": labels})}
+
+    if verb == "label.remove":
+        require(payload, "number", "label")
+        num = int(payload["number"])
+        validate_label(payload["label"], allowlist)
+        charges.append(("night", "labels_applied", 1))
+        enc = urllib.parse.quote(payload["label"], safe="")
+        return {"charges": charges,
+                "action": ("DELETE", "/repos/%s/%s/issues/%d/labels/%s" % (owner, name, num, enc),
+                           None)}
+
+    if verb == "comment.create":
+        require(payload, "number", "body")
+        num = int(payload["number"])
+        body = redact_body(str(payload["body"]))
+        charges += [("night", "issues_commented", 1), ("job", "comments", 1)]
+        return {"charges": charges,
+                "action": ("POST", "/repos/%s/%s/issues/%d/comments" % (owner, name, num),
+                           {"body": body})}
+
+    if verb == "comment.edit":
+        require(payload, "comment_id", "body")
+        assert_bot_owned(repo, payload["comment_id"])       # read-only GET
+        body = redact_body(str(payload["body"]))
+        charges.append(("job", "api_writes", 1))
+        return {"charges": charges,
+                "action": ("PATCH", "/repos/%s/%s/issues/comments/%s" % (owner, name, payload["comment_id"]),
+                           {"body": body})}
+
+    if verb == "reaction.add":
+        if payload.get("content") not in REACTIONS:
+            raise Denied("reaction content must be one of %s" % sorted(REACTIONS))
+        charges.append(("job", "api_writes", 1))
+        if payload.get("comment_id"):
+            path = "/repos/%s/%s/issues/comments/%s/reactions" % (owner, name, payload["comment_id"])
+        else:
+            require(payload, "number")
+            path = "/repos/%s/%s/issues/%d/reactions" % (owner, name, int(payload["number"]))
+        return {"charges": charges, "action": ("POST", path, {"content": payload["content"]})}
+
+    if verb == "pr.open":
+        require(payload, "head", "base", "title")
+        body = redact_body(str(payload.get("body", "")))
+        charges += [("night", "prs_opened", 1), ("repo", "prs_opened", 1)]
+        return {"charges": charges,
+                "action": ("POST", "/repos/%s/%s/pulls" % (owner, name), {
+                    "title": str(payload["title"]), "head": str(payload["head"]),
+                    "base": str(payload["base"]), "body": body,
+                    "draft": bool(payload.get("draft", False))})}
+
+    if verb == "pr.update":
+        require(payload, "number")
+        num = int(payload["number"])
+        if "state" in payload:
+            raise Denied("pr.update may not change state (close/merge are denied verbs)")
+        patch = {}
+        if "title" in payload:
+            patch["title"] = str(payload["title"])
+        if "body" in payload:
+            patch["body"] = redact_body(str(payload["body"]))
+        if "draft" in payload:
+            patch["draft"] = bool(payload["draft"])
+        if not patch:
+            raise Denied("pr.update needs at least one of title/body/draft")
+        charges.append(("job", "api_writes", 1))
+        return {"charges": charges,
+                "action": ("PATCH", "/repos/%s/%s/pulls/%d" % (owner, name, num), patch)}
+
+    raise Denied("unhandled verb: %r" % verb)  # pragma: no cover
+
+
+# --- cap check + apply (under the counter lock) -----------------------------
+
+def check_and_apply(plan, ctx, caps, counters):
+    repo = ctx["repo"]
+    job = ctx.get("job_id") or "nojob"
+    pending = {}   # counter-key -> new value, applied only if ALL checks pass
+
+    def stage(ck, limit, n):
+        cur = pending.get(ck, counters.get(ck, 0))
+        if limit is not None and cur + n > limit:
+            raise CapHit("cap hit: %s would reach %d > %d" % (ck, cur + n, limit))
+        pending[ck] = cur + n
+
+    for scope, key, n in plan["charges"]:
+        if scope == "night":
+            # issue_state_changes is hard-capped at 0 (DESIGN §4.6); the state
+            # verbs are already denied, so this only ever guards labels/comments.
+            stage("night:%s" % key, caps_get(caps, "per_night", key, None), n)
+        elif scope == "repo":
+            stage("repo:%s:%s" % (repo, key), caps_get(caps, "per_repo_per_night", key, None), n)
+        else:
+            stage("job:%s:%s" % (job, key), caps_get(caps, "per_job", key, None), n)
+
+    req = ctx.get("requester")
+    if req is not None:
+        stage("mentions:jobs", caps_get(caps, "mentions", "jobs_per_day", None), 1)
+        stage("mentions:req:%s" % req, caps_get(caps, "mentions", "per_requester_per_day", None), 1)
+
+    counters.update(pending)
+
+
+# --- main -------------------------------------------------------------------
+
+def parse_args(argv):
+    verb, payload, dry = None, None, False
+    ctx = {"repo": None, "job_id": None, "requester": None}
+    i = 0
+    if argv and not argv[0].startswith("-"):
+        verb = argv[0]; i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json":
+            i += 1; payload = json.loads(argv[i])
+        elif a == "--stdin-json":
+            payload = json.loads(sys.stdin.read())
+        elif a == "--repo":
+            i += 1; ctx["repo"] = argv[i]
+        elif a == "--job-id":
+            i += 1; ctx["job_id"] = argv[i]
+        elif a == "--requester":
+            i += 1; ctx["requester"] = argv[i]
+        elif a == "--dry-run":
+            dry = True
+        elif a in ("-h", "--help"):
+            sys.stderr.write(__doc__ or ""); sys.exit(0)
+        else:
+            die("unknown arg: %s" % a, 2)
+        i += 1
+    return verb, payload, ctx, dry
+
+
+def main(argv):
+    verb, payload, ctx, dry = parse_args(argv)
+    if payload is None:
+        die("need --json '{...}' or --stdin-json", 2)
+    if not isinstance(payload, dict):
+        die("payload must be a JSON object", 2)
+    verb = verb or payload.get("verb")
+    if not verb:
+        die("no verb (positional or payload.verb)", 2)
+
+    ctx["repo"] = ctx["repo"] or payload.get("repo")
+    ctx["job_id"] = ctx["job_id"] or payload.get("job_id")
+    ctx["requester"] = ctx["requester"] or payload.get("requester")
+    if not ctx["repo"] or not REPO_RE.match(ctx["repo"]):
+        die("need a valid --repo EpiAware/<repo>", 2)
+
+    caps = load_yaml_caps(os.path.join(_REPO_ROOT, "policy", "caps.yaml"))
+    allowlist = load_label_allowlist()
+
+    try:
+        plan = plan_verb(verb, payload, ctx, caps, allowlist)   # policy + read-only GETs
+    except Denied as d:
+        audit_refusal(ctx["repo"], verb, "denied", str(d))
+        die("DENIED: %s" % d, 4)
+    except RuntimeError as e:
+        die("API error during planning: %s" % e, 5)
+
+    method, path, body = plan["action"]
+
+    if dry:
+        sys.stdout.write(json.dumps({
+            "dry_run": True, "verb": verb, "repo": ctx["repo"],
+            "method": method, "path": path, "charges": plan["charges"],
+        }, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    # cap check AND the mutation happen under one lock: cap hit => no mutation.
+    def run(counters):
+        check_and_apply(plan, ctx, caps, counters)   # raises CapHit before api()
+        return api(method, path, body)
+
+    try:
+        result = with_counters(run)
+    except CapHit as c:
+        audit_refusal(ctx["repo"], verb, "cap_hit", str(c))
+        sys.stderr.write("gh-write: %s\n" % c)
+        return 3
+    except RuntimeError as e:
+        die("API error: %s" % e, 5)
+
+    sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
+    return 0
+
+
+def audit_refusal(repo, verb, kind, reason):
+    path = os.environ.get("EA_AUDIT_LOG")
+    if not path:
+        root = os.environ.get("EA_ROOT")
+        if not root:
+            return
+        path = os.path.join(root, "logs", "audit-%s.jsonl" % time.strftime("%Y-%m", time.gmtime()))
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "kind": "mediator_refusal", "repo": repo, "verb": verb,
+                "refusal": kind, "reason": reason,
+            }, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

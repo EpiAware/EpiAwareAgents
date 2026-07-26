@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+# gh_api — shared GitHub REST read/mutate wrapper (DESIGN §4.7, §7.4).
+#
+# One place to talk to api.github.com so the whole fleet gets the same three
+# behaviours the design pins here, and nowhere else re-implements them badly:
+#   * honour Retry-After (and secondary-rate-limit 403s) with bounded backoff;
+#   * serialise MUTATIONS to >=2s apart across all processes (host-side lock),
+#     so a busy night cannot trip GitHub's abuse detection;
+#   * log x-ratelimit-remaining for every call, and append an audit record for
+#     every mutation (DESIGN §4.9 "every GitHub mutation" is audited).
+#
+# stdlib only (urllib) — no third-party HTTP dep. It is both importable and a
+# CLI so shell jobs and the Python host tools (e.g. gh-write) share one path.
+#
+# Import:
+#     import gh_api
+#     status, headers, data = gh_api.request("GET", "/repos/EpiAware/EpiNow2/issues",
+#                                             token=tok)
+#     status, headers, data = gh_api.request("POST", "/repos/.../labels",
+#                                             token=tok, body={"labels": ["ea:triaged"]})
+#
+# CLI (token from env EA_GH_TOKEN, never argv):
+#     gh_api GET  /repos/EpiAware/EpiNow2/issues/12
+#     gh_api POST /repos/EpiAware/EpiNow2/issues/12/comments --body-file body.json --mutation
+#
+# The token is NEVER printed, logged, or placed on argv. Exit: 0 ok (2xx),
+# 1 HTTP error (>=400), 2 usage, 3 transport error after retries.
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+API_BASE = os.environ.get("EA_GH_API_BASE", "https://api.github.com")
+API_VERSION = "2022-11-28"
+USER_AGENT = "epiaware-agent/gh_api"
+
+# serialise mutations at least this many seconds apart (DESIGN §7.4)
+MUTATION_MIN_GAP_S = 2.0
+# bounded retry budget for Retry-After / secondary limits / transient 5xx
+MAX_RETRIES = 5
+MAX_BACKOFF_S = 120
+
+
+def _state_dir():
+    root = os.environ.get("EA_ROOT")
+    if root:
+        d = os.path.join(root, "state", "gh_api")
+    else:
+        # never crash a read for lack of EA_ROOT; fall back to a temp dir
+        d = os.path.join(os.environ.get("TMPDIR", "/tmp"), "ea-gh_api")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+
+def _audit(record):
+    """Best-effort append to the host-only audit log (DESIGN §4.9)."""
+    root = os.environ.get("EA_ROOT")
+    path = os.environ.get("EA_AUDIT_LOG")
+    if not path:
+        if not root:
+            return
+        month = time.strftime("%Y-%m", time.gmtime())
+        path = os.path.join(root, "logs", "audit-%s.jsonl" % month)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        record = dict(record)
+        record.setdefault("ts", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def _serialise_mutation():
+    """Block until >=MUTATION_MIN_GAP_S has passed since the last mutation.
+
+    Cross-process via an flock'd timestamp file so concurrent jobs cannot
+    burst writes at GitHub. POSIX only (fcntl); degrades to a plain sleep if
+    fcntl is unavailable.
+    """
+    stamp = os.path.join(_state_dir(), "last_mutation")
+    try:
+        import fcntl
+    except ImportError:
+        time.sleep(MUTATION_MIN_GAP_S)
+        return
+    with open(stamp, "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            fh.seek(0)
+            raw = fh.read().strip()
+            last = float(raw) if raw else 0.0
+        except (ValueError, OSError):
+            last = 0.0
+        now = time.time()
+        wait = MUTATION_MIN_GAP_S - (now - last)
+        if wait > 0:
+            time.sleep(wait)
+        fh.seek(0)
+        fh.truncate()
+        fh.write("%.3f" % time.time())
+        fh.flush()
+        fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _log_rate(headers, method, path):
+    remaining = headers.get("x-ratelimit-remaining")
+    if remaining is None:
+        return
+    limit = headers.get("x-ratelimit-limit", "?")
+    sys.stderr.write(
+        "gh_api: %s %s -> x-ratelimit-remaining=%s/%s\n"
+        % (method, path, remaining, limit)
+    )
+
+
+def _full_url(path_or_url):
+    if path_or_url.startswith("http://") or path_or_url.startswith("https://"):
+        return path_or_url
+    if not path_or_url.startswith("/"):
+        path_or_url = "/" + path_or_url
+    return API_BASE + path_or_url
+
+
+def _retry_after(headers, attempt):
+    """Seconds to wait before retry, honouring Retry-After then backing off."""
+    ra = headers.get("retry-after")
+    if ra:
+        try:
+            return min(MAX_BACKOFF_S, max(1, int(float(ra))))
+        except ValueError:
+            pass
+    reset = headers.get("x-ratelimit-reset")
+    if reset:
+        try:
+            delta = int(float(reset)) - int(time.time())
+            if delta > 0:
+                return min(MAX_BACKOFF_S, delta + 1)
+        except ValueError:
+            pass
+    return min(MAX_BACKOFF_S, 2 ** attempt)
+
+
+def request(method, path_or_url, token=None, body=None, headers=None,
+            mutation=None, max_retries=MAX_RETRIES, accept=None):
+    """Perform one GitHub REST call with the fleet's shared policy.
+
+    Returns (status_code, headers_dict, parsed_json_or_None). Raises
+    RuntimeError only on transport failure after exhausting retries.
+    """
+    method = method.upper()
+    if mutation is None:
+        mutation = method not in ("GET", "HEAD", "OPTIONS")
+    url = _full_url(path_or_url)
+
+    hdrs = {
+        "Accept": accept or "application/vnd.github+json",
+        "X-GitHub-Api-Version": API_VERSION,
+        "User-Agent": USER_AGENT,
+    }
+    if token:
+        hdrs["Authorization"] = "Bearer " + token
+    if headers:
+        hdrs.update(headers)
+
+    data = None
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        elif isinstance(body, str):
+            data = body.encode("utf-8")
+        else:
+            data = body
+
+    attempt = 0
+    while True:
+        if mutation:
+            _serialise_mutation()
+        req = urllib.request.Request(url, data=data, method=method)
+        for k, v in hdrs.items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                status = resp.getcode()
+                rhdrs = {k.lower(): v for k, v in resp.headers.items()}
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            status = e.code
+            rhdrs = {k.lower(): v for k, v in (e.headers or {}).items()}
+            raw = e.read() if e.fp else b""
+        except (urllib.error.URLError, OSError) as e:
+            attempt += 1
+            if attempt > max_retries:
+                raise RuntimeError("gh_api transport error: %s" % e)
+            time.sleep(min(MAX_BACKOFF_S, 2 ** attempt))
+            continue
+
+        _log_rate(rhdrs, method, url)
+
+        # Retry on rate limiting (429) and secondary-limit 403s that carry a
+        # Retry-After, and on transient 5xx.
+        retryable = status == 429 or status in (502, 503, 504) or (
+            status == 403 and ("retry-after" in rhdrs
+                               or rhdrs.get("x-ratelimit-remaining") == "0")
+        )
+        if retryable and attempt < max_retries:
+            attempt += 1
+            wait = _retry_after(rhdrs, attempt)
+            sys.stderr.write(
+                "gh_api: %s %s -> %d, retrying in %ds (attempt %d/%d)\n"
+                % (method, url, status, wait, attempt, max_retries)
+            )
+            time.sleep(wait)
+            continue
+
+        parsed = None
+        if raw:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                parsed = None
+
+        if mutation:
+            _audit({
+                "kind": "gh_mutation",
+                "method": method,
+                "url": url.replace(API_BASE, ""),
+                "status": status,
+                "ratelimit_remaining": rhdrs.get("x-ratelimit-remaining"),
+            })
+        return status, rhdrs, parsed
+
+
+# --- CLI --------------------------------------------------------------------
+
+def _usage(code=2):
+    sys.stderr.write(
+        "usage: gh_api METHOD PATH [--body-file FILE] [--mutation] [--accept STR]\n"
+        "       token is read from env EA_GH_TOKEN (never argv)\n"
+    )
+    return code
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] in ("-h", "--help"):
+        return _usage(0 if argv[:1] in (["-h"], ["--help"]) else 2)
+    method = argv[0]
+    path = argv[1]
+    body = None
+    mutation = None
+    accept = None
+    i = 2
+    while i < len(argv):
+        a = argv[i]
+        if a == "--body-file":
+            i += 1
+            if i >= len(argv):
+                return _usage()
+            with open(argv[i], "r", encoding="utf-8") as fh:
+                body = json.load(fh)
+        elif a == "--mutation":
+            mutation = True
+        elif a == "--accept":
+            i += 1
+            if i >= len(argv):
+                return _usage()
+            accept = argv[i]
+        else:
+            sys.stderr.write("gh_api: unknown arg: %s\n" % a)
+            return _usage()
+        i += 1
+
+    token = os.environ.get("EA_GH_TOKEN") or os.environ.get("GH_TOKEN")
+    try:
+        status, _, data = request(method, path, token=token, body=body,
+                                  mutation=mutation, accept=accept)
+    except RuntimeError as e:
+        sys.stderr.write(str(e) + "\n")
+        return 3
+
+    if data is not None:
+        sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return 0 if 200 <= status < 300 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

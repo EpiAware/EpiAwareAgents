@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "status": "ok",
+  "summary": "mock: default canned result — job ran, nothing needed a human.",
+  "artifacts": [],
+  "changed_files": [],
+  "events": [
+    { "type": "job_finished" }
+  ],
+  "usage": {
+    "tier": "mid",
+    "model": "mock",
+    "auth_mode": "subscription",
+    "input_tokens": 1200,
+    "output_tokens": 180,
+    "cache_read_tokens": 0,
+    "num_turns": 2,
+    "duration_s": 3.1,
+    "api_equiv_usd": 0.01,
+    "is_error": false,
+    "session_id": "mock-default"
+  }
+}

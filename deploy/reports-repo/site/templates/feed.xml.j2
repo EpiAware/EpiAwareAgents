@@ -1,0 +1,20 @@
+{#- feed.xml.j2 — Atom of daily headlines + attention raises/resolves
+    (DESIGN §6.5 /feed.xml). Autoescape is ON, so &, <, > in any text are
+    XML-escaped. Feed and entry ids are hostname-free tag: URIs. -#}
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>EpiAware agents — activity</title>
+  <id>tag:epiaware-agent,2026:reports</id>
+  <updated>{{ now }}</updated>
+  <generator>EpiAwareAgentReports/site/build.py</generator>
+  {% if base_url %}<link rel="self" href="{{ base_url.rstrip('/') }}/feed.xml"/>{% endif %}
+  {% for e in entries %}
+  <entry>
+    <title>{{ e.title }}</title>
+    <id>{{ e.id }}</id>
+    {% if e.updated %}<updated>{{ e.updated }}</updated>{% else %}<updated>{{ now }}</updated>{% endif %}
+    {% if e.link %}<link href="{{ e.link }}"/>{% endif %}
+    <summary>{{ e.summary }}</summary>
+  </entry>
+  {% endfor %}
+</feed>

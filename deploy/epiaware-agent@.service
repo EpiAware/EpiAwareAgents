@@ -1,0 +1,71 @@
+# deploy/epiaware-agent@.service — templated systemd unit for ONE fleet job.
+#
+# DESIGN §5.11 / R11 / P18. The instance name %i is the job the scheduler runs
+# (sync, triage, mentions, report, doctor, budget, ...). systemd calls ONLY
+# bin/agentctl, which owns locking, timeouts, and event logging (DESIGN §2.1);
+# this unit is a thin, hardened launcher that runs as the low-privilege
+# `epiagent` user and reads all host-local config from an EnvironmentFile.
+#
+# Install: see deploy/README.md. Enable a job with its paired timer, e.g.
+#   systemctl enable --now epiaware-agent@sync.timer
+#
+# NOTE: this file contains NO secrets and NO host-specific paths beyond the
+# documented install locations (/opt root-owned code, /etc key+env). Real values
+# (App id, image digest, EA_ROOT) live in /etc/epiaware-agent/host.env, which is
+# host-local and gitignored (committed template: deploy/host.env.example).
+
+[Unit]
+Description=EpiAwareAgents fleet job (%i)
+Documentation=https://github.com/EpiAware/EpiAwareAgents
+# Jobs are self-contained; only require the network to be up, never other jobs.
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=epiagent
+Group=epiagent
+
+# Host-local configuration (App id, EA_ROOT, EA_CODE_ROOT, EA_IMAGE, sandbox
+# mode, notify command). The leading '-' means "start anyway if absent" only on
+# the .local drop-in; the base file is required.
+EnvironmentFile=/etc/epiaware-agent/host.env
+EnvironmentFile=-/etc/epiaware-agent/host.env.local
+
+# The single scheduler entrypoint. %i is a systemd instance name (already
+# constrained to a safe charset); agentctl re-validates the job name.
+ExecStart=/opt/epiaware-agent/EpiAwareAgents/bin/agentctl %i
+
+# A per-job wall-clock ceiling as a backstop; agentctl also enforces its own,
+# finer, per-job timeout (DESIGN §7.2). SIGINT first, 60s to wind down, then
+# SIGKILL — matches the "SIGINT-first with 60s wind-down" rule (DESIGN §5.1).
+TimeoutStartSec=5400
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=no
+
+# --- least-privilege hardening ---------------------------------------------
+# The agent user already owns only ephemeral state (/srv). These directives are
+# defence-in-depth so a compromised job cannot touch the code tree, the key, or
+# the rest of the host. The container is still the primary isolation boundary
+# (DESIGN §4.3); this hardens the thin host-side launcher around it.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+# Writable state only under the ephemeral tree; everything else read-only.
+ReadWritePaths=/srv/epiaware-agent
+# /opt (code) and /etc/epiaware-agent (key) are NOT listed => read-only to us.
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# Docker (and tailscale, for the report/doctor jobs) need AF_UNIX + AF_INET.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Do NOT set a restrictive SystemCallFilter here: the job shells out to docker,
+# git, python and (for report) tailscale; over-filtering the launcher buys
+# little and breaks noisily. Isolation lives in the container, not the launcher.
+
+[Install]
+WantedBy=multi-user.target

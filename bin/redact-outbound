@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# redact-outbound — secret-pattern + high-entropy tripwire on any outbound text
+# (comment bodies, PR descriptions, report files). DESIGN §4.7: on a match this
+# BLOCKS (nonzero exit + a reason on stderr) and never emits the text; when
+# clean it passes the text through to stdout so it can sit in a pipe.
+#
+# This is a TRIPWIRE, not a wall (DESIGN §3.3.6): a determined encoder within
+# the 400-line diff cap is not fully bounded here — the real bounds are the
+# byte-level push guard, declared-file-set check, single-repo tokens, and
+# egress restriction. This layer catches the accidental and the lazy, and
+# raises a flag for the report's security_events counters.
+#
+# Usage:
+#   printf '%s' "$body" | redact-outbound [--label NAME]        # pipe filter
+#   redact-outbound [--label NAME] --file PATH                  # check a file
+#   redact-outbound [--label NAME] --check --file PATH          # check, no echo
+#
+# The reason NEVER contains the matched secret — only its kind, length, and a
+# line number. Exit: 0 clean; 1 blocked; 2 usage error.
+
+import math
+import re
+import sys
+
+# High-signal credential patterns (DESIGN §4.7).
+PATTERNS = [
+    ("github_token",      re.compile(r"gh[psuor]_[A-Za-z0-9]{20,}")),
+    ("github_pat",        re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
+    ("anthropic_key",     re.compile(r"sk-ant-[A-Za-z0-9_-]{16,}")),
+    ("openai_key",        re.compile(r"sk-[A-Za-z0-9]{32,}")),
+    ("aws_access_key_id", re.compile(r"A(?:KIA|SIA|GPA|IDA|ROA|NPA)[0-9A-Z]{16}")),
+    ("aws_secret_hint",   re.compile(r"aws_secret_access_key\s*[=:]\s*\S+", re.I)),
+    ("pem_private_key",   re.compile(r"-----BEGIN[A-Z ]*PRIVATE KEY-----")),
+    ("slack_token",       re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("google_api_key",    re.compile(r"AIza[0-9A-Za-z_-]{35}")),
+]
+
+# High-entropy candidate tokens (base64-ish blobs). Bounded to reduce false
+# positives on legitimate content.
+TOKEN_RE = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+ENTROPY_MIN = 4.0      # bits/char
+MIN_LEN = 32
+# git object ids / hex digests are legitimately high-entropy and common in
+# reports and comments; exempt pure hex up to 64 chars.
+HEX_RE = re.compile(r"\A[0-9a-fA-F]{1,64}\Z")
+
+
+def shannon_entropy(s):
+    if not s:
+        return 0.0
+    counts = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(s)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def line_of(text, index):
+    return text.count("\n", 0, index) + 1
+
+
+def scan(text, allow_entropy=False):
+    """Return (kind, detail) of the first finding, or None if clean."""
+    for kind, pat in PATTERNS:
+        m = pat.search(text)
+        if m:
+            return (kind, "line %d, %d chars" % (line_of(text, m.start()),
+                                                 len(m.group(0))))
+    if allow_entropy:
+        return None
+    for m in TOKEN_RE.finditer(text):
+        tok = m.group(0)
+        if len(tok) < MIN_LEN:
+            continue
+        if HEX_RE.match(tok):
+            continue                      # git SHA / hex digest: allowed
+        ent = shannon_entropy(tok)
+        if ent >= ENTROPY_MIN:
+            return ("high_entropy_token",
+                    "line %d, len %d, entropy %.2f bits/char"
+                    % (line_of(text, m.start()), len(tok), ent))
+    return None
+
+
+def main():
+    label = "outbound"
+    path = None
+    check_only = False
+    allow_entropy = False
+
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--label":
+            i += 1
+            if i >= len(args):
+                sys.stderr.write("redact-outbound: --label needs a value\n")
+                return 2
+            label = args[i]
+        elif a == "--file":
+            i += 1
+            if i >= len(args):
+                sys.stderr.write("redact-outbound: --file needs a value\n")
+                return 2
+            path = args[i]
+        elif a == "--check":
+            check_only = True
+        elif a == "--allow-entropy":
+            allow_entropy = True
+        elif a in ("-h", "--help"):
+            sys.stderr.write(__doc__ or "")
+            return 0
+        else:
+            sys.stderr.write("redact-outbound: unknown arg: %s\n" % a)
+            return 2
+        i += 1
+
+    if path is not None:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError as e:
+            sys.stderr.write("redact-outbound: cannot read %s: %s\n" % (path, e))
+            return 2
+    else:
+        text = sys.stdin.read()
+
+    finding = scan(text, allow_entropy=allow_entropy)
+    if finding:
+        kind, detail = finding
+        sys.stderr.write(
+            "redact-outbound: BLOCKED (%s): matched %s (%s); text withheld\n"
+            % (label, kind, detail)
+        )
+        return 1
+
+    # clean: pass the text through (unless a check-only file scan)
+    if not (check_only and path is not None):
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

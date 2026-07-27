@@ -1,0 +1,71 @@
+{# index.html.j2 — the page Sam opens over coffee. Order is deliberate
+   (DESIGN §6.5): Needs-you FIRST, delta narrative SECOND, numbers THIRD,
+   ops log collapsed. #}
+{% extends "base.html.j2" %}
+{% import "_macros.html.j2" as m %}
+{% block content %}
+
+<section class="needs-you">
+  <h1>Needs you</h1>
+  {% if needs_you %}
+  <ul class="att-list">
+    {% for item in needs_you %}
+    {{ m.attention_item(item) }}
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="nothing">Nothing new needs you today.</p>
+  {% endif %}
+</section>
+
+{% if latest %}
+<section class="narrative">
+  <h2>What changed{% if latest.date %} · <a href="/day/{{ latest.date }}.html">{{ latest.date }}</a>{% endif %}</h2>
+  {% if latest.fallback_narrative %}<p class="note">(auto-generated headline — the narrative call fell back)</p>{% endif %}
+  <p class="headline">{{ latest.narrative.headline or "No narrative for this day." }}</p>
+  {% if latest.narrative.bullets %}
+  <ul class="bullets">
+    {% for b in latest.narrative.bullets %}<li>{{ b }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+</section>
+
+<section class="numbers">
+  <h2>Numbers</h2>
+  {{ m.count_grid(latest.counts) }}
+  <p class="att-summary">
+    Attention: {{ latest.attention_delta.new }} new,
+    {{ latest.attention_delta.resolved }} resolved,
+    {{ latest.attention_delta.open_total }} open
+    (oldest {{ latest.attention_delta.oldest_open_nights }} nights).
+    Usage: ${{ '%.2f' % latest.usage.api_equiv_usd }} API-equivalent,
+    {{ latest.usage.limit_errors }} limit error{{ '' if latest.usage.limit_errors == 1 else 's' }}.
+  </p>
+</section>
+{% else %}
+<p class="nothing">No daily records yet.</p>
+{% endif %}
+
+{% if ops_log %}
+<details class="ops-log">
+  <summary>Ops log ({{ ops_log|length }} routine item{{ '' if ops_log|length == 1 else 's' }})</summary>
+  <ul class="att-list">
+    {% for item in ops_log %}
+    {{ m.attention_item(item) }}
+    {% endfor %}
+  </ul>
+</details>
+{% endif %}
+
+{% if recent_days|length > 1 %}
+<details class="recent">
+  <summary>Recent days</summary>
+  <ul class="daylist">
+    {% for d in recent_days %}
+    <li><a href="/day/{{ d.date }}.html">{{ d.date }}</a> — {{ d.narrative.headline or "(no narrative)" }}</li>
+    {% endfor %}
+  </ul>
+</details>
+{% endif %}
+
+{% endblock %}

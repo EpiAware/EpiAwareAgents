@@ -1,0 +1,40 @@
+# policy/caps.yaml — hard per-verb / per-window WRITE caps (DESIGN §4.6).
+#
+# These caps are enforced by CODE, never by a model: bin-host/gh-write reads
+# this file, counts every mutation host-side under a per-day flock, and does the
+# cap check AND the mutation under the SAME lock so two concurrent jobs cannot
+# both slip past the same edge. A cap hit is a CLEAN STOP plus an event — never
+# a silent overflow (DESIGN §4.6, PAIN-POINTS P12/P24).
+#
+# The values below are the DESIGN §4.6 baseline verbatim. gh-write ships the
+# identical numbers as built-in DEFAULT_CAPS, so this file documents and pins
+# them; if it is missing or unparseable gh-write fails safe to those defaults.
+#
+# Parser note (keep this file boring): gh-write uses PyYAML when present and a
+# tiny flow-map fallback otherwise. Keep each group on ONE line in `{k: v}`
+# flow form and DO NOT put trailing `# comments` on those lines — put comments
+# on their own line. Values are non-negative integers only.
+#
+# Windows:
+#   per_night          — reset each scheduling night (the whole fleet).
+#   per_repo_per_night — the same, scoped to a single repo.
+#   per_job            — one container / work unit.
+#   mentions           — per calendar day, the mention pipeline (DESIGN §5.4).
+
+# Fleet-wide, per night. issue_state_changes is pinned at 0: the close/lock
+# state verbs are DENIED outright by gh-write, and this 0 is the belt-and-braces
+# cap so a bug can never open that door. issues_opened caps NEW-issue creation
+# (the weekly retro's cross-package pattern issues, §5.9) — a low, hard ceiling
+# so pattern-mining can never spam a shared repo (DESIGN §4.6, §5.9, P27).
+per_night: {prs_opened: 4, issues_commented: 20, labels_applied: 100, issue_state_changes: 0, issues_opened: 2}
+
+# Per repo, per night. Stops the whole PR budget landing on one package.
+per_repo_per_night: {prs_opened: 2}
+
+# Per work unit (one container). wallclock_minutes is the mediator's own view;
+# the container also runs under an outer `timeout` and EA_TIMEOUT_S.
+per_job: {comments: 5, api_writes: 50, wallclock_minutes: 45}
+
+# Mention pipeline, per day. jobs_per_day bounds total substantive mentions;
+# per_requester_per_day is the anti-oracle / anti-flood cap (DESIGN §5.4, P24).
+mentions: {jobs_per_day: 10, per_requester_per_day: 3}

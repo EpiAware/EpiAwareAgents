@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "status": "ok",
+  "summary": "Design record drafted for the estimator smoothing-window issue.",
+  "artifacts": [],
+  "changed_files": [],
+  "events": [],
+  "_output": {
+    "problem": "The smoothing window is hard-coded and cannot be tuned per call, which blocks the reproducibility work in issue 812.",
+    "approach": "Add an optional `smoothing_window` argument to the estimator entry point, threading it through to the internal smoother with the current hard-coded value as the default so existing callers are unaffected. Validate it is a positive odd integer at the boundary and document the new argument.",
+    "declared_file_set": ["R/estimate.R", "man/estimate.Rd", "tests/testthat/test-estimate.R"],
+    "test_plan": "Add a testthat case that passes an explicit smoothing_window and asserts the estimator output changes accordingly; keep the existing default-window test to lock in backward compatibility.",
+    "difficulty": "medium",
+    "human_decisions": []
+  },
+  "usage": {
+    "tier": "high",
+    "model": "mock",
+    "auth_mode": "subscription",
+    "input_tokens": 21000,
+    "output_tokens": 900,
+    "cache_read_tokens": 0,
+    "num_turns": 9,
+    "duration_s": 42.7,
+    "api_equiv_usd": 0.18,
+    "is_error": false,
+    "session_id": "mock-design"
+  }
+}

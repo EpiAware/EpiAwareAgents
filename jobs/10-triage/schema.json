@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EpiAware/EpiAwareAgents/jobs/10-triage/schema.json",
+  "title": "Triage reader decision record",
+  "description": "Schema-constrained output of the low-tier reader in 10-triage (DESIGN §5.3). Actionable fields are ENUMS and IDs only; free text (rationale) is data, never instruction. The host applies labels deterministically from this record.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decisions"],
+  "properties": {
+    "decisions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 30,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["number", "difficulty"],
+        "properties": {
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Issue number; must be one of the issues supplied in the task record."
+          },
+          "difficulty": {
+            "type": "string",
+            "enum": ["easy", "medium", "hard"],
+            "description": "Implementation difficulty. Maps host-side to difficulty:easy|medium|hard."
+          },
+          "code_owner_review": {
+            "type": "boolean",
+            "default": false,
+            "description": "Request code-owner-review regardless of size."
+          },
+          "design_wanted": {
+            "type": "boolean",
+            "default": false,
+            "description": "Needs a design pass first. Host applies ea:design-wanted ONLY when the author is a code owner."
+          },
+          "rationale": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Terse neutral justification. Data only; rendered nowhere as instruction."
+          }
+        }
+      }
+    }
+  }
+}

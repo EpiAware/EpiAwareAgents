@@ -1,0 +1,122 @@
+# containers/Dockerfile.agent — the pinned runner image for one work unit.
+#
+# DESIGN §2.2, §4.3, §4.4, §7.4 / PAIN-POINTS P28. This image is CATTLE: one
+# fresh container per work unit (ea-spawn), read-only rootfs, cap-drop ALL,
+# non-root, no host mounts of the credential store. NOTHING secret is ever baked
+# in — the GitHub token arrives at runtime via a mode-0600 --env-file and the
+# Anthropic credential is copied into a tmpfs at spawn (never in the image, never
+# a layer). Build this image with a plain `docker build`; it takes no secrets.
+#
+# It carries exactly what a Julia/R maintenance agent needs, plus the two
+# binaries Claude Code's native Linux sandbox depends on (bubblewrap + socat,
+# DESIGN §4.4 / docs snapshot §4) so the in-container OS-level sandbox can run as
+# defence-in-depth on top of Docker.
+#
+# ---------------------------------------------------------------------------
+# MONTHLY-REBUILD POLICY (DESIGN §4.3, §7.4 / realism 1.5)
+# ---------------------------------------------------------------------------
+# The `claude` CLI and the model lineup are a MOVING dependency. This image is
+# rebuilt on a monthly cadence — the single deliberate upgrade point — and:
+#   1. the pinned versions below (ARGs) are bumped in ONE PR;
+#   2. the package diff (apt + npm + Julia/R) is captured and logged;
+#   3. the mock-adapter smoke test (harness/adapters/mock) is run against the
+#      NEW image BEFORE it is promoted to the pinned digest ea-spawn uses, so a
+#      JSON/error-format change in the CLI cannot silently red-fail every job at
+#      3am;
+#   4. only then is the new digest recorded as EA_IMAGE (deploy/host.env).
+# Never auto-`latest`: unpinned upgrades are how the whole fleet breaks at once.
+# ---------------------------------------------------------------------------
+
+# Base is pinned by DIGEST at build promotion time; the tag here is a
+# human-readable hint only. Replace the placeholder digest at each monthly
+# rebuild (step 4 above).
+# TODO(monthly): pin to a specific sha256 digest, e.g.
+#   FROM debian@sha256:REPLACE_WITH_PINNED_BASE_DIGEST
+FROM debian:bookworm-slim
+
+# --- pinned versions (bumped only at the monthly rebuild) -------------------
+# All are PLACEHOLDERS: set the exact versions your monthly rebuild verified.
+ARG JULIA_VERSION=1.10.0            # TODO(monthly): pin to the verified Julia release
+ARG JULIA_MAJOR=1.10
+ARG CLAUDE_CLI_VERSION=0.0.0        # TODO(monthly): pin the exact `claude` CLI version
+                                    #   (e.g. @anthropic-ai/claude-code@<x.y.z>)
+ARG TARGETARCH=amd64
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    JULIA_DEPOT_PATH=/workspace/.julia \
+    # keep Claude Code / gh / git config inside the writable workspace (§3.3.4)
+    HOME=/home/agent
+
+# --- OS toolchain: Julia + R + git + the sandbox helpers --------------------
+# bubblewrap + socat are REQUIRED by Claude Code's native Linux sandbox
+# (DESIGN §4.4). git is used only against the disposable in-workspace clone.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        bubblewrap \
+        socat \
+        r-base \
+        r-base-dev \
+        build-essential \
+        libcurl4-openssl-dev \
+        libssl-dev \
+        libxml2-dev \
+        nodejs \
+        npm \
+        jq \
+        python3 \
+        python3-venv \
+        tini; \
+    rm -rf /var/lib/apt/lists/*
+
+# --- Julia (pinned tarball; verified at the monthly rebuild) ----------------
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+        amd64) jarch=x64;  jdir=x86_64 ;; \
+        arm64) jarch=aarch64; jdir=aarch64 ;; \
+        *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    url="https://julialang-s3.julialang.org/bin/linux/${jarch}/${JULIA_MAJOR}/julia-${JULIA_VERSION}-linux-${jdir}.tar.gz"; \
+    curl -fsSL "$url" -o /tmp/julia.tar.gz; \
+    mkdir -p /opt/julia; \
+    tar -xzf /tmp/julia.tar.gz -C /opt/julia --strip-components=1; \
+    rm -f /tmp/julia.tar.gz; \
+    ln -s /opt/julia/bin/julia /usr/local/bin/julia; \
+    julia --version
+
+# --- the pinned Claude Code CLI ---------------------------------------------
+# PINNED, never `latest` (realism 1.5). The monthly rebuild is the only place
+# this version moves, and the mock smoke test gates promotion.
+RUN set -eux; \
+    npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}"; \
+    # record the resolved version into the image for auditability at runtime
+    (claude --version || true) > /etc/claude-cli-version 2>/dev/null || true; \
+    npm cache clean --force
+
+# --- non-root user 1500 (matches ea-spawn --user 1500:1500, DESIGN §4.3) ----
+# The container runs read-only with this uid; $HOME and the depot live on the
+# writable tmpfs/workspace, never in a baked layer.
+RUN set -eux; \
+    groupadd --gid 1500 agent; \
+    useradd --uid 1500 --gid 1500 --create-home --home-dir /home/agent \
+        --shell /usr/sbin/nologin agent; \
+    mkdir -p /home/agent/.claude; \
+    chown -R 1500:1500 /home/agent
+
+# The harness code is bind-mounted read-only at /harness by ea-spawn; the
+# workspace clone at /workspace (rw); creds copied into /run/creds (rw tmpfs).
+# None of those are baked here — declared for documentation only.
+VOLUME ["/workspace"]
+WORKDIR /workspace
+
+USER 1500:1500
+
+# tini reaps the CLI's child processes cleanly under the container's pid limit.
+ENTRYPOINT ["/usr/bin/tini", "--"]
+# ea-spawn overrides the command with `/harness/bin/run-job <JOB_KIND>`.
+CMD ["/harness/bin/run-job"]

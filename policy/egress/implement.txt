@@ -1,0 +1,40 @@
+# deploy/egress/implement.txt — v3 egress allowlist for the `implement`
+# job-kind (50-implement: actor + fresh-context reviewer, mid tier).
+# DESIGN §4.4, §9 v3; containers/proxy-addon.py.
+#
+# Format: one rule per line, "<host> <path-prefix>". A path-prefix of "/"
+# allows every path on that host. Blank lines and "#" comments are ignored.
+# Safe placeholders only (CLAUDE.md hard rule 6 / DESIGN §4.2).
+#
+# implement is the one job-kind that actually BUILDS and RUNS the package
+# under change (DESIGN §5.7): `julia --project instantiate/test` and/or
+# `R CMD check` need their respective package registries. This is the
+# canonical "per-job-kind registry hosts" case DESIGN §4.4 calls out.
+#
+# NOTE regardless of this file: containers/proxy-addon.py hard-blocks the
+# user-content host list (*.github.io, raw.githubusercontent.com,
+# gist.githubusercontent.com, objects.githubusercontent.com) UNCONDITIONALLY,
+# for every job-kind — a test/build step reaching for one of those hosts is
+# exactly the "malicious test payload as exfil channel" shape redteam M3
+# describes, and it is blocked here regardless of what the design record or
+# an injected file in the checkout asks for.
+
+# Claude Code API calls (the model call itself; actor + reviewer containers).
+api.anthropic.com /
+
+# GitHub REST/GraphQL API: read the design record, checks; gh-write posts the
+# PR/comments/labels host-side, but the container itself may read via `gh`.
+api.github.com /
+
+# Archive downloads (fixed core host, DESIGN §4.4).
+codeload.github.com /
+
+# --- per-job-kind registry hosts (DESIGN §4.4) ------------------------------
+# Julia General registry + package server (Pkg.instantiate / Pkg.test).
+pkg.julialang.org /
+
+# CRAN: cran.r-project.org is a canonical mirror; cloud.r-project.org is the
+# CDN-backed default mirror R itself points at (options("repos")). Both listed
+# since either may be configured depending on the package's DESCRIPTION/repo.
+cran.r-project.org /
+cloud.r-project.org /

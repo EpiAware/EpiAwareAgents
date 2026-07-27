@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+# finish-job — the byte-level pre-push guard (DESIGN §4.5, PAIN-POINTS P1).
+#
+# HOST-ONLY, root-owned tree. This is the single most security-critical file in
+# the fleet, because it is where a proposed change LEAVES the container and
+# touches the host. The container's /workspace/.git is attacker-controlled: any
+# `git` command run against it executes .git/hooks/*, core.hooksPath,
+# core.fsmonitor, aliases and pager directives ON THE HOST as epiagent — a full
+# escape of the "no host mounts" model (PAIN-POINTS P1). Therefore:
+#
+#   finish-job NEVER runs git against the workspace, and never even reads the
+#   workspace .git. It reads ONE file — /workspace/.ea-result.json — as a plain
+#   bag of bytes: a manifest of {path, op, content} entries the container wrote.
+#
+# It then, in order (DESIGN §4.5):
+#   1. Parse the manifest; validate the branch/base/repo names.
+#   2. Validate EVERY path: repo-relative, no '..', no absolute; realpath stays
+#      inside a FRESH host clone (not the workspace); reject symlinked
+#      components; reject denied prefixes (.github/workflows, CODEOWNERS,
+#      .claude) case-insensitively; every path within the design's DECLARED file
+#      set (supplied by the trusted host caller, NOT by the manifest).
+#   3. <=400 changed lines total unless --large-change-ok (a TRUSTED host flag,
+#      set only when a human applied ea:large-change-ok — never read from the
+#      manifest).
+#   4. No base64 / high-entropy blob in any content; redact-outbound passes over
+#      every file body and the commit message.
+#   5. Apply onto a FRESH host clone of the bare mirror, every git call run with
+#      hooks/fsmonitor/ext-protocol disabled and empty global/system config; the
+#      commit author is forced to the bot identity; then push the branch.
+#
+# Any refusal => NO push. finish-job raises an attention item + prints a reason;
+# the caller labels ea:agent-stuck via gh-write.
+#
+# The GH token for the push is read from env EA_GH_TOKEN (never argv, never a
+# remote URL — it is fed to git through an env-reading credential helper).
+#
+# Usage:
+#   finish-job --workspace DIR --repo EpiAware/<repo> \
+#              --declared-files FILE [--mirror PATH] [--max-lines N] \
+#              [--large-change-ok] [--dry-run]
+# Exit: 0 pushed / 2 usage / 10 refused (validation) / 20 apply/push error.
+
+import base64
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+MAX_LINES_DEFAULT = 400
+BRANCH_RE = re.compile(r"^epiaware-agent/[a-z0-9-]+/[0-9]+(-[a-z0-9-]+)?$")
+BASE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,120}$")
+REPO_RE = re.compile(r"^EpiAware/[A-Za-z0-9._-]+$")
+
+BOT_LOGIN = os.environ.get("EA_BOT_LOGIN", "epiaware-agent[bot]")
+BOT_USER_ID = os.environ.get("EA_BOT_USER_ID", "0000000")  # placeholder; set in host.env
+BOT_EMAIL = "%s+%s@users.noreply.github.com" % (BOT_USER_ID, BOT_LOGIN)
+
+# git invoked with every foot-gun disabled; NEVER against the workspace.
+GIT_HARDENED = [
+    "git",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "protocol.ext.allow=never",
+    "-c", "core.symlinks=false",
+]
+GIT_ENV = dict(os.environ)
+GIT_ENV.update({
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_SYSTEM": "/dev/null",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ALLOW_PROTOCOL": "file:https",
+})
+
+ENTROPY_MIN = 4.3           # bits/char for a "blob" verdict
+BLOB_MIN_LEN = 96           # a suspiciously long unbroken token
+B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]{120,}$")
+TOKEN_RE = re.compile(r"[A-Za-z0-9+/_=-]{%d,}" % BLOB_MIN_LEN)
+HEX_RE = re.compile(r"\A[0-9a-fA-F]+\Z")
+
+
+class Refuse(Exception):
+    pass
+
+
+def die(msg, code):
+    sys.stderr.write("finish-job: %s\n" % msg)
+    sys.exit(code)
+
+
+def audit(record):
+    path = os.environ.get("EA_AUDIT_LOG")
+    if not path:
+        root = os.environ.get("EA_ROOT")
+        if not root:
+            return
+        month = time.strftime("%Y-%m", time.gmtime())
+        path = os.path.join(root, "logs", "audit-%s.jsonl" % month)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        record = dict(record)
+        record.setdefault("ts", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def raise_attention(repo, reason):
+    """Best-effort ea:agent-stuck attention item on refusal (DESIGN §4.5.4)."""
+    audit({"kind": "guard_refusal", "repo": repo, "reason": reason})
+    repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    log_event = os.path.join(repo_root, "bin", "log-event")
+    if os.path.exists(log_event):
+        try:
+            subprocess.run(
+                [log_event, "attention_raise",
+                 "id=guard:%s" % repo, "severity=blocked",
+                 "next_action_code=review_guard_refusal"],
+                check=False, capture_output=True,
+            )
+        except OSError:
+            pass
+
+
+# --- path validation --------------------------------------------------------
+
+def normalize_relpath(path):
+    if not isinstance(path, str) or not path:
+        raise Refuse("empty or non-string path")
+    if path.startswith("/"):
+        raise Refuse("absolute path rejected: %r" % path)
+    if "\x00" in path:
+        raise Refuse("NUL in path")
+    norm = os.path.normpath(path)
+    if norm.startswith("..") or "/../" in norm or norm == "." :
+        raise Refuse("path escapes repo root: %r" % path)
+    segments = norm.split("/")
+    if ".." in segments:
+        raise Refuse("'..' component in path: %r" % path)
+    lower = norm.lower()
+    lsegs = [s.lower() for s in segments]
+    # denied prefixes (case-insensitive), DESIGN §4.5.2 / PAIN-POINTS P25:
+    if lsegs[:2] == [".github", "workflows"]:
+        raise Refuse("workflow file denied (App cannot touch .github/workflows): %r" % path)
+    if lsegs[-1] == "codeowners":
+        raise Refuse("CODEOWNERS denied: %r" % path)
+    if ".claude" in lsegs:
+        # Deny only the ENFORCEMENT PROFILE (hard rule 2 = workflows / CI trust /
+        # a role's .claude profile), matching .claude/hooks/guard-write.py. The
+        # convention files .claude/rules/** and .claude/skills/** stay writable —
+        # they are the legitimate target of the weekly retro's self-fix PRs
+        # (DESIGN §5.9), which are human-reviewed and human-merged like any other.
+        _i = lsegs.index(".claude")
+        _nxt = lsegs[_i + 1] if _i + 1 < len(lsegs) else ""
+        if _nxt in ("settings.json", "settings.local.json", "hooks", "agents"):
+            raise Refuse(".claude enforcement profile denied: %r" % path)
+    if ".git" in lsegs:
+        raise Refuse(".git path denied: %r" % path)
+    return norm
+
+
+def tree_symlinks(clone_root, ref):
+    """Set of paths that are symlinks in the git tree (mode 120000).
+
+    Read from git's tree metadata, NOT the working copy: we deliberately check
+    out with core.symlinks=false (so a repo symlink materialises as an inert
+    regular file and can never be followed), which means os.path.islink cannot
+    see them. The tree is authoritative regardless of checkout behaviour.
+    """
+    out = subprocess.run(GIT_HARDENED + ["ls-tree", "-r", ref], cwd=clone_root,
+                         env=GIT_ENV, capture_output=True, check=True)
+    syms = set()
+    for line in out.stdout.decode("utf-8", "replace").splitlines():
+        # "<mode> <type> <sha>\t<path>"
+        meta, _, path = line.partition("\t")
+        if meta.split(" ", 1)[0] == "120000":
+            syms.add(path)
+    return syms
+
+
+def assert_no_symlink(clone_root, relpath, tree_syms):
+    """Reject if the target path, or any ancestor, is a symlink in the base
+    tree, or if the resolved path escapes the clone root (defence in depth)."""
+    if relpath in tree_syms:
+        raise Refuse("target is a symlink in the base tree: %s" % relpath)
+    parts = relpath.split("/")
+    for i in range(1, len(parts)):
+        if "/".join(parts[:i]) in tree_syms:
+            raise Refuse("symlinked directory component in path: %s" % relpath)
+    # belt-and-suspenders filesystem checks on the fresh clone
+    full = os.path.join(clone_root, relpath)
+    real_root = os.path.realpath(clone_root)
+    cur = clone_root
+    for p in parts[:-1]:
+        cur = os.path.join(cur, p)
+        if os.path.islink(cur):
+            raise Refuse("symlinked directory component: %s" % cur[len(clone_root):])
+    if os.path.lexists(full) and os.path.islink(full):
+        raise Refuse("target is a symlink: %s" % relpath)
+    resolved = os.path.realpath(full)
+    if resolved != real_root and not resolved.startswith(real_root + os.sep):
+        raise Refuse("path resolves outside clone: %r" % relpath)
+
+
+# --- blob / entropy detection (self-contained; security-critical) ----------
+
+def shannon(s):
+    if not s:
+        return 0.0
+    counts = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(s)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def assert_no_blob(relpath, content):
+    for i, line in enumerate(content.splitlines(), 1):
+        stripped = line.strip()
+        if B64_LINE_RE.match(stripped):
+            raise Refuse("base64-like blob at %s:%d (len %d)" % (relpath, i, len(stripped)))
+        for m in TOKEN_RE.finditer(line):
+            tok = m.group(0)
+            if HEX_RE.match(tok) and len(tok) <= 64:
+                continue                       # git sha / hex digest allowed
+            if shannon(tok) >= ENTROPY_MIN:
+                raise Refuse("high-entropy blob at %s:%d (len %d, %.2f bits/char)"
+                             % (relpath, i, len(tok), shannon(tok)))
+
+
+def redact_check(label, text):
+    """Run bin/redact-outbound as an additional tripwire (DESIGN §4.5.2)."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    redact = os.path.join(repo_root, "bin", "redact-outbound")
+    if not os.path.exists(redact):
+        return  # internal assert_no_blob still enforces the hard rule
+    try:
+        proc = subprocess.run([redact, "--label", label], input=text.encode("utf-8"),
+                              capture_output=True)
+    except OSError:
+        return
+    if proc.returncode != 0:
+        raise Refuse("redact-outbound blocked %s: %s"
+                     % (label, proc.stderr.decode("utf-8", "replace").strip()))
+
+
+# --- change-line counting ---------------------------------------------------
+
+def count_changed_lines(op, base_content, new_content):
+    if op == "delete":
+        return len((base_content or "").splitlines())
+    old = (base_content or "").splitlines()
+    new = (new_content or "").splitlines()
+    import difflib
+    sm = difflib.SequenceMatcher(a=old, b=new, autojunk=False)
+    changed = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "replace":
+            changed += max(i2 - i1, j2 - j1)
+        elif tag == "delete":
+            changed += (i2 - i1)
+        elif tag == "insert":
+            changed += (j2 - j1)
+    return changed
+
+
+# --- git helpers (fresh clone only) -----------------------------------------
+
+def git(args, cwd, capture=True):
+    return subprocess.run(GIT_HARDENED + args, cwd=cwd, env=GIT_ENV,
+                          capture_output=capture, check=True)
+
+
+def read_base_file(clone_root, relpath):
+    full = os.path.join(clone_root, relpath)
+    if not os.path.exists(full) or os.path.islink(full):
+        return None
+    with open(full, "r", encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def content_of(entry):
+    if "content" in entry and entry["content"] is not None:
+        c = entry["content"]
+        if not isinstance(c, str):
+            raise Refuse("content must be a string")
+        return c
+    if "content_b64" in entry and entry["content_b64"] is not None:
+        try:
+            return base64.b64decode(entry["content_b64"], validate=True).decode("utf-8")
+        except Exception as e:
+            raise Refuse("bad content_b64: %s" % e)
+    raise Refuse("upsert entry has no content")
+
+
+# --- main -------------------------------------------------------------------
+
+def parse_args(argv):
+    o = {"workspace": None, "repo": None, "declared": None, "mirror": None,
+         "max_lines": MAX_LINES_DEFAULT, "large_ok": False, "dry": False}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--workspace":
+            i += 1; o["workspace"] = argv[i]
+        elif a == "--repo":
+            i += 1; o["repo"] = argv[i]
+        elif a == "--declared-files":
+            i += 1; o["declared"] = argv[i]
+        elif a == "--mirror":
+            i += 1; o["mirror"] = argv[i]
+        elif a == "--max-lines":
+            i += 1; o["max_lines"] = int(argv[i])
+        elif a == "--large-change-ok":
+            o["large_ok"] = True
+        elif a == "--dry-run":
+            o["dry"] = True
+        elif a in ("-h", "--help"):
+            sys.stderr.write(__doc__ or ""); sys.exit(0)
+        else:
+            die("unknown arg: %s" % a, 2)
+        i += 1
+    return o
+
+
+def load_declared_set(path):
+    if not path:
+        die("--declared-files is required: the trusted design file set (a path "
+            "per line). The manifest's own claim is not trusted.", 2)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            decl = set()
+            for ln in fh:
+                ln = ln.strip()
+                if ln and not ln.startswith("#"):
+                    decl.add(os.path.normpath(ln))
+            return decl
+    except OSError as e:
+        die("cannot read declared-files %s: %s" % (path, e), 2)
+
+
+def main(argv):
+    o = parse_args(argv)
+    if not o["workspace"] or not o["repo"]:
+        die("need --workspace and --repo", 2)
+    repo = o["repo"]
+    if not REPO_RE.match(repo):
+        die("refusing repo %r (must match ^EpiAware/)" % repo, 2)
+    declared = load_declared_set(o["declared"])
+
+    result_path = os.path.join(o["workspace"], ".ea-result.json")
+    try:
+        with open(result_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError) as e:
+        die("cannot read manifest %s: %s" % (result_path, e), 20)
+
+    try:
+        branch = manifest.get("branch") or ""
+        base = manifest.get("base") or "main"
+        commit_msg = manifest.get("commit_message") or manifest.get("summary") or "epiaware-agent change"
+        changed = manifest.get("changed_files")
+        if not BRANCH_RE.match(branch):
+            raise Refuse("branch %r must match epiaware-agent/<job>/<n>[-slug]" % branch)
+        if not BASE_RE.match(base):
+            raise Refuse("invalid base branch %r" % base)
+        if not isinstance(changed, list) or not changed:
+            raise Refuse("changed_files must be a non-empty list")
+        redact_check("commit-message", commit_msg)
+
+        # normalise + policy-validate every declared path first (no I/O yet).
+        norm_entries = []
+        for entry in changed:
+            if not isinstance(entry, dict):
+                raise Refuse("changed_files entry must be an object")
+            op = entry.get("op", "upsert")
+            if op not in ("upsert", "delete"):
+                raise Refuse("op must be upsert|delete, got %r" % op)
+            rel = normalize_relpath(entry.get("path"))
+            if rel not in declared:
+                raise Refuse("path not in the design's declared file set: %r" % rel)
+            norm_entries.append((op, rel, entry))
+    except Refuse as r:
+        raise_attention(repo, str(r))
+        die("REFUSED: %s" % r, 10)
+
+    # fresh host clone of the bare mirror (NOT the workspace).
+    mirror = o["mirror"]
+    if not mirror:
+        root = os.environ.get("EA_MIRRORS") or (
+            os.path.join(os.environ["EA_ROOT"], "mirrors") if os.environ.get("EA_ROOT") else None)
+        if not root:
+            die("no --mirror and EA_MIRRORS/EA_ROOT unset", 2)
+        mirror = os.path.join(root, repo.split("/", 1)[1] + ".git")
+    if not os.path.isdir(mirror):
+        die("bare mirror not found (run 00-sync): %s" % mirror, 20)
+
+    tmp = tempfile.mkdtemp(prefix="ea-finish-", dir=os.environ.get("EA_WORK") or None)
+    clone_root = os.path.join(tmp, "clone")
+    try:
+        try:
+            git(["clone", "--quiet", "--no-hardlinks", "--branch", base,
+                 "file://" + os.path.realpath(mirror), clone_root], cwd=tmp)
+        except subprocess.CalledProcessError as e:
+            die("clone of base %r failed: %s" % (base, e.stderr.decode("utf-8", "replace")), 20)
+
+        try:
+            tree_syms = tree_symlinks(clone_root, base)
+        except subprocess.CalledProcessError as e:
+            die("cannot read base tree: %s" % e.stderr.decode("utf-8", "replace"), 20)
+
+        try:
+            total_changed = 0
+            for op, rel, entry in norm_entries:
+                assert_no_symlink(clone_root, rel, tree_syms)
+                base_content = read_base_file(clone_root, rel)
+                if op == "delete":
+                    if base_content is None:
+                        raise Refuse("delete of non-existent file: %r" % rel)
+                    total_changed += count_changed_lines("delete", base_content, None)
+                    continue
+                new_content = content_of(entry)
+                redact_check("file:%s" % rel, new_content)
+                assert_no_blob(rel, new_content)
+                total_changed += count_changed_lines("upsert", base_content, new_content)
+
+            if total_changed > o["max_lines"] and not o["large_ok"]:
+                raise Refuse("%d changed lines exceeds %d (needs a human's ea:large-change-ok)"
+                             % (total_changed, o["max_lines"]))
+        except Refuse as r:
+            raise_attention(repo, str(r))
+            die("REFUSED: %s" % r, 10)
+
+        if o["dry"]:
+            sys.stdout.write(json.dumps({
+                "status": "would-push", "repo": repo, "branch": branch, "base": base,
+                "changed_files": len(norm_entries), "changed_lines": total_changed,
+            }, indent=2) + "\n")
+            return 0
+
+        # apply validated content onto the clone (plain file writes; never
+        # `git apply` of an attacker patch), then commit as the bot and push.
+        try:
+            # -B (create-or-reset), not -b: when branch == base (unstick/escalate
+            # push onto the PR's OWN head branch), the branch already exists in
+            # the fresh `--branch base` clone and `-b` aborts. -B stays on it and
+            # commits on top; for a new branch it behaves like -b. Same clone,
+            # same validation, same forced-fast-forward push. (BLOCKER-2)
+            git(["checkout", "-q", "-B", branch], cwd=clone_root)
+            add_paths = []
+            for op, rel, entry in norm_entries:
+                full = os.path.join(clone_root, rel)
+                if op == "delete":
+                    os.remove(full)
+                else:
+                    os.makedirs(os.path.dirname(full) or clone_root, exist_ok=True)
+                    with open(full, "w", encoding="utf-8") as fh:
+                        fh.write(content_of(entry))
+                add_paths.append(rel)
+
+            git(["add", "--"] + add_paths, cwd=clone_root)
+
+            commit_env = dict(GIT_ENV)
+            commit_env.update({
+                "GIT_AUTHOR_NAME": BOT_LOGIN, "GIT_AUTHOR_EMAIL": BOT_EMAIL,
+                "GIT_COMMITTER_NAME": BOT_LOGIN, "GIT_COMMITTER_EMAIL": BOT_EMAIL,
+            })
+            subprocess.run(
+                GIT_HARDENED + ["-c", "user.name=" + BOT_LOGIN,
+                                "-c", "user.email=" + BOT_EMAIL,
+                                "commit", "--quiet", "-m", commit_msg],
+                cwd=clone_root, env=commit_env, capture_output=True, check=True)
+
+            head = subprocess.run(GIT_HARDENED + ["rev-parse", "HEAD"], cwd=clone_root,
+                                  env=GIT_ENV, capture_output=True, check=True)
+            commit_sha = head.stdout.decode().strip()
+
+            # push: token via an env-reading credential helper, NEVER in the URL
+            # and NEVER on argv. EA_GH_TOKEN must be exported by the caller.
+            # EA_GITHUB_BASE is host-config only (default github.com; also lets a
+            # GitHub Enterprise base be set) — never attacker-supplied.
+            base_url = os.environ.get("EA_GITHUB_BASE", "https://github.com").rstrip("/")
+            local_remote = base_url.startswith("file://") or base_url.startswith("/")
+            if not local_remote and not os.environ.get("EA_GH_TOKEN"):
+                die("EA_GH_TOKEN not set (needed to push)", 20)
+            remote = "%s/%s.git" % (base_url, repo)
+            helper = ('!f() { printf "username=x-access-token\\npassword=%s\\n" '
+                      '"$EA_GH_TOKEN"; }; f')
+            push = subprocess.run(
+                GIT_HARDENED + ["-c", "credential.helper=", "-c", "credential.helper=" + helper,
+                                "push", remote, "%s:refs/heads/%s" % (branch, branch)],
+                cwd=clone_root, env=GIT_ENV, capture_output=True)
+            if push.returncode != 0:
+                die("push failed: %s" % push.stderr.decode("utf-8", "replace").strip(), 20)
+        except subprocess.CalledProcessError as e:
+            die("apply failed: %s" % e.stderr.decode("utf-8", "replace").strip(), 20)
+        except OSError as e:
+            die("apply failed writing files: %s" % e, 20)
+
+        audit({
+            "kind": "push_applied", "repo": repo, "branch": branch, "base": base,
+            "commit": commit_sha, "changed_files": len(norm_entries),
+            "changed_lines": total_changed,
+        })
+        sys.stdout.write(json.dumps({
+            "status": "pushed", "repo": repo, "branch": branch, "base": base,
+            "commit": commit_sha, "changed_files": len(norm_entries),
+            "changed_lines": total_changed,
+        }) + "\n")
+        return 0
+    finally:
+        subprocess.run(["rm", "-rf", "--", tmp], check=False)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

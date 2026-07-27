@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# ea-lock — flock wrapper at job + repo granularity; execs a command with the
+# lock held for the command's whole lifetime (DESIGN §5.1 "flock per job and
+# per repo"). Missed contention is a clean no-op, never corruption.
+#
+# The lock file descriptor is intentionally left without FD_CLOEXEC so the
+# flock survives the final exec and is released only when the executed command
+# (and everything it started that inherited the fd) exits.
+#
+# Usage:
+#   ea-lock --job JOB [--repo OWNER/REPO] [--name NAME] \
+#           [--timeout SECONDS | --nonblock] -- CMD [ARGS...]
+#
+# Lock scope precedence: --name overrides; otherwise job[+repo].
+# Exit codes: command's own exit code on success; 75 (EX_TEMPFAIL) if the lock
+# could not be acquired (nonblock, or timeout elapsed); 2 on usage error.
+
+set -euo pipefail
+
+die() { printf 'ea-lock: %s\n' "$*" >&2; exit 2; }
+
+: "${EA_ROOT:?EA_ROOT must be set (see deploy/host.env.example)}"
+EA_LOCKS="${EA_LOCKS:-$EA_ROOT/state/locks}"
+
+JOB="" REPO="" NAME="" TIMEOUT="" NONBLOCK=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --job)      JOB="${2:-}";      shift 2 || die "--job needs a value" ;;
+    --repo)     REPO="${2:-}";     shift 2 || die "--repo needs a value" ;;
+    --name)     NAME="${2:-}";     shift 2 || die "--name needs a value" ;;
+    --timeout)  TIMEOUT="${2:-}";  shift 2 || die "--timeout needs a value" ;;
+    --nonblock) NONBLOCK=1;        shift ;;
+    --)         shift; break ;;
+    -*)         die "unknown flag: $1" ;;
+    *)          break ;;
+  esac
+done
+
+[ $# -ge 1 ] || die "no command given (expected: ... -- CMD [ARGS])"
+
+# --- validate scope components (never interpolate GitHub text unquoted) -----
+if [ -n "$NAME" ]; then
+  case "$NAME" in *[!A-Za-z0-9._-]*|'') die "invalid --name" ;; esac
+  key="$NAME"
+else
+  [ -n "$JOB" ] || die "one of --job or --name is required"
+  case "$JOB" in *[!a-z0-9.-]*|'') die "invalid --job: $JOB" ;; esac
+  key="job-$JOB"
+  if [ -n "$REPO" ]; then
+    case "$REPO" in
+      EpiAware/*) : ;;
+      *) die "refusing non-EpiAware repo scope: $REPO" ;;
+    esac
+    # sanitise owner/repo into a flat, safe lock-file token
+    repo_tok="${REPO//[!A-Za-z0-9._-]/_}"
+    key="${key}__repo-${repo_tok}"
+  fi
+fi
+# hard length cap on the file token
+key="${key:0:180}"
+
+mkdir -p -- "$EA_LOCKS"
+lockfile="$EA_LOCKS/$key.lock"
+
+# --- acquire ----------------------------------------------------------------
+exec {lk}>"$lockfile" || die "cannot open lock file: $lockfile"
+
+if [ "$NONBLOCK" -eq 1 ]; then
+  flock -n "$lk" || exit 75
+elif [ -n "$TIMEOUT" ]; then
+  case "$TIMEOUT" in *[!0-9]*|'') die "invalid --timeout" ;; esac
+  flock -w "$TIMEOUT" "$lk" || exit 75
+else
+  flock "$lk"
+fi
+
+# --- run with the lock held (fd inherited across exec) ----------------------
+exec "$@"

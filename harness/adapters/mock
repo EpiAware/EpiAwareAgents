@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+# harness/adapters/mock — replay a canned .ea-result.json (and, when the job
+# asked for structured output, a canned .ea-output.json) from a fixtures dir so
+# the WHOLE pipeline (selectors, locks, gh-write, finish-job, reporting) runs in
+# CI and local dry-runs with ZERO model calls (DESIGN §8, harness/INTERFACE.md
+# §5, PAIN-POINTS R-a). Scaffolded in v1; wired into tests/ in v2.
+#
+# It makes no network calls and spends no tokens: it resolves a fixture, copies
+# it verbatim to $EA_WORKDIR/.ea-result.json (stripping the test-only "_exit"
+# and "_output" keys), and exits with a code derived from the fixture's status
+# (or forced by "_exit"). With no fixture at all it synthesizes a valid
+# status:ok result, so the pipeline never breaks for want of a canned file.
+#
+# STRUCTURED OUTPUT (.ea-output.json), so mock can drive READER-based jobs
+# (triage/design/mentions-reader) end-to-end, not just no-write smoke tests:
+#   * When the resolved fixture carries a top-level "_output" object AND
+#     $EA_OUTPUT_SCHEMA is set to a readable schema file, the adapter validates
+#     "_output" against that schema with a small built-in JSON-Schema-subset
+#     validator (stdlib only — the container image is not guaranteed a
+#     `jsonschema` package; see harness/INTERFACE.md §1 EA_OUTPUT_SCHEMA). A
+#     validation failure is a loud, nonzero-exit harness error — a broken
+#     fixture must never be silently swallowed the way a bad hand-authored one
+#     would be.
+#   * On success the (schema-clean) "_output" value is written VERBATIM to
+#     $EA_WORKDIR/.ea-output.json, mirroring exactly what
+#     harness/adapters/claude-code does with the model's structured payload
+#     (INTERFACE.md §1 "persist the validated record to .ea-output.json").
+#   * A fixture with no "_output" key writes NO .ea-output.json even when
+#     EA_OUTPUT_SCHEMA is set — this is the existing, still-supported shape
+#     (e.g. a fixture that only carries label_applied/mention_handled events in
+#     .ea-result.json); jobs/10-triage/triage.py and jobs/30-mentions/mentions.py
+#     already fall back to reading those events when .ea-output.json is absent,
+#     so old fixtures keep working unchanged.
+#   * "_output" (like "_exit") is always stripped before .ea-result.json is
+#     written, so the emitted result stays schema-clean regardless of whether
+#     EA_OUTPUT_SCHEMA was set for this run.
+#
+# See harness/adapters/fixtures/README.md for the fixture format and
+# tests/README.md for how tests/ drives this adapter end-to-end.
+
+set -euo pipefail
+
+die() { printf 'adapter/mock: %s\n' "$*" >&2; exit 20; }   # 20 = harness-error
+
+SELF="$(readlink -f -- "$0")"
+ADAPTER_DIR="$(cd -- "$(dirname -- "$SELF")" && pwd)"       # …/harness/adapters
+HARNESS_DIR="$(dirname -- "$ADAPTER_DIR")"                  # …/harness
+REPO_ROOT="$(dirname -- "$HARNESS_DIR")"
+
+EA_WORKDIR="${EA_WORKDIR:-$PWD}"
+[ -d "$EA_WORKDIR" ] || die "EA_WORKDIR does not exist: $EA_WORKDIR"
+RESULT_FILE="$EA_WORKDIR/.ea-result.json"
+OUTPUT_FILE="$EA_WORKDIR/.ea-output.json"
+
+FIXTURES_DIR="${EA_MOCK_FIXTURES:-$ADAPTER_DIR/fixtures}"
+JOB_KIND="${JOB_KIND:-}"
+EA_ROLE="${EA_ROLE:-}"
+
+command -v python3 >/dev/null 2>&1 || die "python3 not found on PATH"
+
+# --- resolve the fixture (first hit wins; see INTERFACE.md §5) --------------
+FIXTURE=""
+if [ -n "${EA_MOCK_FIXTURE:-}" ]; then
+  [ -r "$EA_MOCK_FIXTURE" ] || die "EA_MOCK_FIXTURE not readable: $EA_MOCK_FIXTURE"
+  FIXTURE="$EA_MOCK_FIXTURE"
+else
+  for cand in \
+    "$FIXTURES_DIR/${JOB_KIND}.${EA_ROLE}.json" \
+    "$FIXTURES_DIR/${JOB_KIND}.json" \
+    "$FIXTURES_DIR/default.json"
+  do
+    if [ -n "${JOB_KIND}${EA_ROLE}" ] || [ "$cand" = "$FIXTURES_DIR/default.json" ]; then
+      if [ -r "$cand" ]; then FIXTURE="$cand"; break; fi
+    fi
+  done
+fi
+
+# --- emit the result (+ optional structured output) -------------------------
+# python does the JSON work so we never shell-parse JSON. It writes both files
+# atomically and prints the exit code to stdout for the shell to consume.
+EXIT_CODE="$(
+EA_MOCK_OUTPUT_SCHEMA="${EA_OUTPUT_SCHEMA:-}" \
+python3 - "$FIXTURE" "$RESULT_FILE" "$OUTPUT_FILE" <<'PY'
+import json, os, re, sys
+
+fixture_path, result_path, output_path = sys.argv[1], sys.argv[2], sys.argv[3]
+schema_path = os.environ.get("EA_MOCK_OUTPUT_SCHEMA") or ""
+
+def status_to_exit(status):
+    return 0 if status == "ok" else 10   # fail/stuck -> 10 (INTERFACE.md §3)
+
+
+# --- a small, stdlib-only JSON-Schema SUBSET validator ----------------------
+# Covers exactly the constructs the jobs/*/schema.json files use (type, enum,
+# required/properties/additionalProperties, items, min/maxLength,
+# min/maxItems, pattern, minimum/maximum, oneOf). NOT a general validator —
+# this is a test/CI seam, not the real adapter's contract enforcement (the
+# claude-code adapter passes --json-schema to the CLI itself; the model's
+# schema fidelity is Anthropic's, not re-verified here). Deliberately dependency
+# -free: the runner image is not guaranteed a `jsonschema` package.
+def _type_ok(inst, t):
+    if t == "object":  return isinstance(inst, dict)
+    if t == "array":   return isinstance(inst, list)
+    if t == "string":  return isinstance(inst, str)
+    if t == "integer": return isinstance(inst, int) and not isinstance(inst, bool)
+    if t == "number":  return isinstance(inst, (int, float)) and not isinstance(inst, bool)
+    if t == "boolean": return isinstance(inst, bool)
+    if t == "null":    return inst is None
+    return True
+
+
+def validate_schema(inst, schema, errors, path="$"):
+    if not isinstance(schema, dict):
+        return
+    if "oneOf" in schema:
+        matched = 0
+        for sub in schema["oneOf"]:
+            sub_errs = []
+            validate_schema(inst, sub, sub_errs, path)
+            if not sub_errs:
+                matched += 1
+        if matched != 1:
+            errors.append("%s: expected exactly one oneOf branch to match (matched %d)"
+                          % (path, matched))
+        return
+    t = schema.get("type")
+    if t is not None:
+        types = t if isinstance(t, list) else [t]
+        if not any(_type_ok(inst, tt) for tt in types):
+            errors.append("%s: expected type %s, got %s" % (path, types, type(inst).__name__))
+            return
+    if "enum" in schema and inst not in schema["enum"]:
+        errors.append("%s: %r not in enum %r" % (path, inst, schema["enum"]))
+    if isinstance(inst, str):
+        if "minLength" in schema and len(inst) < schema["minLength"]:
+            errors.append("%s: shorter than minLength %d" % (path, schema["minLength"]))
+        if "maxLength" in schema and len(inst) > schema["maxLength"]:
+            errors.append("%s: longer than maxLength %d" % (path, schema["maxLength"]))
+        pat = schema.get("pattern")
+        if pat and re.search(pat, inst) is None:
+            errors.append("%s: %r does not match pattern %r" % (path, inst, pat))
+    if isinstance(inst, (int, float)) and not isinstance(inst, bool):
+        if "minimum" in schema and inst < schema["minimum"]:
+            errors.append("%s: %r < minimum %r" % (path, inst, schema["minimum"]))
+        if "maximum" in schema and inst > schema["maximum"]:
+            errors.append("%s: %r > maximum %r" % (path, inst, schema["maximum"]))
+    if isinstance(inst, list):
+        if "minItems" in schema and len(inst) < schema["minItems"]:
+            errors.append("%s: shorter than minItems %d" % (path, schema["minItems"]))
+        if "maxItems" in schema and len(inst) > schema["maxItems"]:
+            errors.append("%s: longer than maxItems %d" % (path, schema["maxItems"]))
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            for i, item in enumerate(inst):
+                validate_schema(item, items_schema, errors, "%s[%d]" % (path, i))
+    if isinstance(inst, dict):
+        props = schema.get("properties") or {}
+        for req in (schema.get("required") or []):
+            if req not in inst:
+                errors.append("%s: missing required property %r" % (path, req))
+        if schema.get("additionalProperties") is False:
+            for k in inst:
+                if k not in props:
+                    errors.append("%s: additional property %r not allowed" % (path, k))
+        for k, v in inst.items():
+            if k in props:
+                validate_schema(v, props[k], errors, "%s.%s" % (path, k))
+
+
+if fixture_path and os.path.exists(fixture_path):
+    try:
+        with open(fixture_path) as fh:
+            data = json.load(fh)
+    except Exception as exc:
+        sys.stderr.write("adapter/mock: bad fixture JSON %s: %s\n" % (fixture_path, exc))
+        sys.exit(99)
+    forced = data.pop("_exit", None)          # test-only override, stripped out
+    output_payload = data.pop("_output", None)  # test-only .ea-output.json seed
+    status = data.get("status", "ok")
+    if status not in ("ok", "fail", "stuck"):
+        sys.stderr.write("adapter/mock: fixture status not in enum: %r\n" % (status,))
+        sys.exit(99)
+    exit_code = int(forced) if forced is not None else status_to_exit(status)
+else:
+    # no fixture anywhere: synthesize a valid ok result so CI never stalls
+    data = {
+        "schema_version": 1,
+        "status": "ok",
+        "summary": "mock adapter: no fixture found; synthesized ok result.",
+        "artifacts": [],
+        "changed_files": [],
+        "events": [],
+        "usage": {
+            "tier": os.environ.get("EA_TIER", ""),
+            "model": "mock",
+            "auth_mode": os.environ.get("EA_AUTH_MODE", "subscription"),
+            "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+            "num_turns": 0, "duration_s": 0.0, "api_equiv_usd": 0.0,
+            "is_error": False, "session_id": "mock",
+        },
+    }
+    exit_code = 0
+    output_payload = None
+
+# stamp run identity into usage so the pipeline sees consistent tier/auth even
+# when a static fixture predates this run (does not alter the job outcome)
+usage = data.setdefault("usage", {})
+usage.setdefault("model", "mock")
+if os.environ.get("EA_TIER"):      usage["tier"] = os.environ["EA_TIER"]
+if os.environ.get("EA_AUTH_MODE"): usage["auth_mode"] = os.environ["EA_AUTH_MODE"]
+data.setdefault("schema_version", 1)
+
+# --- structured output (.ea-output.json), fixture-driven --------------------
+# Only when the fixture opted in with "_output" AND the job asked for
+# structured output (EA_OUTPUT_SCHEMA set). A fixture with no "_output" writes
+# no .ea-output.json — jobs fall back to .ea-result.json events (unchanged
+# backward-compatible behaviour, see fixtures/README.md).
+if output_payload is not None and schema_path:
+    if not os.path.exists(schema_path):
+        sys.stderr.write("adapter/mock: EA_OUTPUT_SCHEMA not readable: %s\n" % schema_path)
+        sys.exit(99)
+    try:
+        with open(schema_path) as fh:
+            schema = json.load(fh)
+    except Exception as exc:
+        sys.stderr.write("adapter/mock: bad schema JSON %s: %s\n" % (schema_path, exc))
+        sys.exit(99)
+    errors = []
+    validate_schema(output_payload, schema, errors)
+    if errors:
+        sys.stderr.write(
+            "adapter/mock: fixture \"_output\" fails EA_OUTPUT_SCHEMA %s (%d error(s)):\n"
+            % (schema_path, len(errors)))
+        for e in errors:
+            sys.stderr.write("  - %s\n" % e)
+        sys.exit(99)   # loud failure: a broken fixture must never be hidden
+
+    otmp = output_path + ".tmp"
+    with open(otmp, "w") as fh:
+        json.dump(output_payload, fh, indent=2, sort_keys=False)
+        fh.write("\n")
+    os.replace(otmp, output_path)
+
+tmp = result_path + ".tmp"
+with open(tmp, "w") as fh:
+    json.dump(data, fh, indent=2, sort_keys=False)
+    fh.write("\n")
+os.replace(tmp, result_path)
+print(exit_code)
+PY
+)" || die "fixture replay failed"
+
+case "$EXIT_CODE" in
+  ''|*[!0-9]*) die "fixture replay produced no valid exit code" ;;
+esac
+
+printf 'adapter/mock: replayed %s -> %s (exit %s)\n' \
+  "${FIXTURE:-<synthesized>}" "$RESULT_FILE" "$EXIT_CODE" >&2
+exit "$EXIT_CODE"

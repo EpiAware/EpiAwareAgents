@@ -1,0 +1,112 @@
+{# period.html.j2 — one weekly/monthly/quarterly/yearly rollup (DESIGN §6.5 v3:
+   "Rollups ... period narratives"). Built from data/{weekly,monthly,quarterly,
+   yearly}/**/*.json records produced by site/rollup.py. Same renderer-as-
+   security-boundary rules as day.html.j2: autoescape ON, record text is data,
+   every url must be org-public (enforced by rollup.py before the record is
+   ever written, and again here implicitly since autoescape never trusts it).
+
+   NOT YET wired into site/build.py's own nav/page set — see rollup.py's
+   `--render` for a standalone preview in the meantime; a future build.py
+   change is expected to glob period records onto this template once a
+   scheduled rollup job exists (v3 follow-up). #}
+{% extends "base.html.j2" %}
+{% set period_noun = {"weekly": "week", "monthly": "month",
+                       "quarterly": "quarter", "yearly": "year"}[record.period_type] %}
+{% block content %}
+
+<p class="crumb"><a href="/index.html">← Needs you</a></p>
+<h1>{{ record.period_type|capitalize }} {{ record.period_id }}</h1>
+<p class="note">
+  {{ record.start_date }} – {{ record.end_date }}
+  {% if record.days_covered is defined %}
+  · {{ record.days_covered }} day{{ '' if record.days_covered == 1 else 's' }} of reports rolled up
+  {% endif %}
+</p>
+
+{% if is_empty %}
+{% include "period_nothing.html.j2" %}
+{% else %}
+
+<section class="narrative">
+  <p class="headline">{{ record.narrative.headline }}</p>
+  {% if record.narrative.bullets %}
+  <ul class="bullets">
+    {% for b in record.narrative.bullets %}<li>{{ b }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+</section>
+
+<section class="numbers">
+  <h2>Numbers</h2>
+  <ul class="counts">
+    <li><b>{{ record.counts.issues_triaged }}</b> triaged</li>
+    <li><b>{{ record.counts.designs_posted }}</b> designs</li>
+    <li><b>{{ record.counts.prs_opened }}</b> PRs opened</li>
+    <li><b>{{ record.counts.prs_ready }}</b> PRs ready</li>
+    <li><b>{{ record.counts.prs_merged }}</b> PRs merged</li>
+    <li><b>{{ record.counts.ci_fixed }}</b> CI fixed</li>
+    <li><b>{{ record.counts.mentions_handled }}</b> mentions</li>
+    <li><b>{{ record.counts.mentions_declined }}</b> declined</li>
+  </ul>
+</section>
+
+{% if record.get('attention_summary') %}
+<section class="att-summary-section">
+  <h2>Attention</h2>
+  <p class="att-summary">
+    {{ record.attention_summary.raised }} raised,
+    {{ record.attention_summary.resolved }} resolved,
+    {{ record.attention_summary.open_at_end }} open at {{ period_noun }} end
+    (oldest {{ record.attention_summary.oldest_open_nights }} nights).
+  </p>
+</section>
+{% endif %}
+
+{% if record.get('notable_actions') %}
+<section class="actions">
+  <h2>Notable actions</h2>
+  <ul class="action-list">
+    {% for a in record.notable_actions %}
+    <li>
+      <span class="atype">{{ a.type }}</span>
+      <a href="{{ a.url }}">{{ a.repo }}#{{ a.number }}</a> — {{ a.summary }}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="usage">
+  <h2>Usage</h2>
+  <p>
+    {{ record.usage.sessions }} sessions ·
+    ${{ '%.2f' % record.usage.api_equiv_usd }} API-equivalent
+    (low ${{ '%.2f' % record.usage.by_tier.low }},
+     mid ${{ '%.2f' % record.usage.by_tier.mid }},
+     high ${{ '%.2f' % record.usage.by_tier.high }}) ·
+    {{ record.usage.limit_errors }} limit errors.
+  </p>
+</section>
+
+{% if record.get('patterns') %}
+<details class="ops-log">
+  <summary>Patterns rolled up this {{ period_noun }} ({{ record.patterns|length }})</summary>
+  <ul class="obs-list">
+    {% for p in record.patterns %}
+    <li class="obs">
+      <p class="obs-note">[{{ p.category }}] {{ p.summary }}</p>
+      <p class="obs-meta">
+        {{ p.repos|join(', ') }}
+        {% if p.get('evidence_urls') %}
+          · evidence:
+          {% for u in p.evidence_urls %}<a href="{{ u }}">link{{ loop.index }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+        {% endif %}
+      </p>
+    </li>
+    {% endfor %}
+  </ul>
+</details>
+{% endif %}
+
+{% endif %}
+{% endblock %}

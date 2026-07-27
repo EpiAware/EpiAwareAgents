@@ -1,0 +1,54 @@
+# Local, machine-specific, or generated files that must never enter the public
+# repo. Secrets, credential stores, tokens, and host state live OUTSIDE this
+# tree entirely (under ${EA_ROOT}); this list is defence-in-depth so a stray
+# local file cannot be committed by accident.
+
+# Claude Code / harness local overrides (per-machine tool grants, never shared).
+.claude/settings.local.json
+settings.local.json
+
+# Python bytecode / caches.
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local virtualenvs.
+.venv/
+venv/
+env/
+
+# Locally-materialised host env (the committed file is host.env.example only).
+host.env
+deploy/host.env
+*.env
+!*.env.example
+
+# Any accidental credential material — belt and braces (real secrets live under
+# ${EA_ROOT}, never here). Blocked so a misplaced copy cannot be staged.
+*.pem
+*.key
+*.p12
+*credentials*
+*.token
+app-key*
+
+# Ephemeral state / scratch that might get symlinked or copied in during dev.
+state/
+work/
+mirrors/
+logs/
+transcripts/
+*.log
+*.jsonl
+
+# OS / editor cruft.
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/

@@ -1,0 +1,51 @@
+{# attention.html.j2 — the full two-contract store (DESIGN §6.2): Needs-you,
+   then the collapsed ops log, then the resolved archive. #}
+{% extends "base.html.j2" %}
+{% import "_macros.html.j2" as m %}
+{% block content %}
+
+<h1>Attention</h1>
+
+<section class="needs-you">
+  <h2>Needs you ({{ needs_you|length }})</h2>
+  {% if needs_you %}
+  <ul class="att-list">
+    {% for item in needs_you %}{{ m.attention_item(item) }}{% endfor %}
+  </ul>
+  {% else %}
+  <p class="nothing">Nothing needs you right now.</p>
+  {% endif %}
+</section>
+
+<details class="ops-log"{% if ops_log %} {% endif %}>
+  <summary>Ops log ({{ ops_log|length }})</summary>
+  {% if ops_log %}
+  <ul class="att-list">
+    {% for item in ops_log %}{{ m.attention_item(item) }}{% endfor %}
+  </ul>
+  {% else %}
+  <p class="nothing">No routine items.</p>
+  {% endif %}
+</details>
+
+{% if resolved %}
+<details class="resolved">
+  <summary>Resolved archive ({{ resolved|length }})</summary>
+  <ul class="att-list">
+    {% for item in resolved %}
+    <li class="att att-resolved">
+      <span class="sev sev-resolved">resolved</span>
+      <div class="att-body">
+        <p class="att-action">{{ item.next_action_text }}</p>
+        <p class="att-meta">
+          {% if item.url %}<a href="{{ item.url }}">{{ item.repo }}{% if item.number %}#{{ item.number }}{% endif %}</a>{% else %}{{ item.repo }}{% endif %}
+          {% if item.get('resolved_reason') %} · {{ item.resolved_reason }}{% endif %}
+        </p>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+</details>
+{% endif %}
+
+{% endblock %}

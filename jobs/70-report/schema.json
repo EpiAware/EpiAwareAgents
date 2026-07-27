@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EpiAware/EpiAwareAgents/jobs/70-report/schema.json",
+  "title": "Daily narrative (delta) record",
+  "description": "Schema-constrained output of the single low-tier narrative call in 70-report (DESIGN §6.1). The model narrates over aggregate facts computed deterministically by aggregate.py; it never produces numbers or actions. Rendered with autoescape (DESIGN §6.5); treat as data.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["headline", "bullets"],
+  "properties": {
+    "headline": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 140,
+      "description": "The single most useful thing a maintainer should know about today — what changed / what needs them."
+    },
+    "bullets": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 6,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "description": "Optional supporting delta detail, most-actionable first. Empty for a quiet day."
+    }
+  }
+}

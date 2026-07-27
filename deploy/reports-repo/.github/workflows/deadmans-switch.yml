@@ -1,0 +1,157 @@
+# Dead-man's switch: fail (and email Sam) if the daily report goes stale.
+# DESIGN §6.4 / PAIN-POINTS P4. This is the off-host silence alarm — it runs on
+# GitHub, not on the desktop whose death it must detect. It reads ONLY its own
+# checkout, needs ZERO repository secrets (the built-in GITHUB_TOKEN is enough),
+# and on staleness it BOTH opens/updates a pinned issue AND fails the workflow,
+# because GitHub emails the owner on a scheduled-workflow failure for free.
+#
+# Scheduled workflows only run from the default branch (by design) — so this file
+# must live on the reports repo's default branch to fire.
+name: deadmans-switch
+
+on:
+  schedule:
+    # Every 6 hours. The minute is arbitrary and SHOULD be jittered per install
+    # (avoid the top-of-hour thundering herd); it is not a real, load-bearing value.
+    - cron: "23 */6 * * *"
+  workflow_dispatch: {}
+
+# Least privilege: read the checkout, write the one pinned issue. Nothing else.
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: deadmans-switch
+  cancel-in-progress: false
+
+jobs:
+  freshness:
+    runs-on: ubuntu-latest
+    env:
+      STALE_HOURS: "36"
+      GH_TOKEN: ${{ github.token }}
+      ISSUE_TITLE: "Automated maintainer: daily report is stale"
+    steps:
+      # Pinned by commit SHA (DESIGN §4.9 — all Actions SHA-pinned).
+      - name: Checkout reports repo
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Measure report freshness
+        id: check
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import glob, json, os, sys
+          from datetime import datetime, timezone
+
+          stale_hours = float(os.environ["STALE_HOURS"])
+          now = datetime.now(timezone.utc)
+
+          # Real records live in data/daily/<year>/<date>.json. The checked-in
+          # template sample is *.example.json — never counted as a live report.
+          paths = [p for p in glob.glob("data/daily/**/*.json", recursive=True)
+                   if not p.endswith(".example.json")]
+
+          def record_time(path):
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      rec = json.load(fh)
+              except (OSError, ValueError):
+                  return None
+              ts = rec.get("generated_at")
+              if ts:
+                  try:
+                      return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                  except ValueError:
+                      pass
+              # Fall back to the record's date at the 06:00Z publish time.
+              d = rec.get("date")
+              if d:
+                  try:
+                      return datetime.strptime(d, "%Y-%m-%d").replace(
+                          hour=6, tzinfo=timezone.utc)
+                  except ValueError:
+                      pass
+              return None
+
+          times = [t for t in (record_time(p) for p in paths) if t is not None]
+
+          def emit(**kv):
+              for k, v in kv.items():
+                  print("%s=%s" % (k, v))
+
+          if not times:
+              # No live report yet: the pipeline has not started, not stopped.
+              # Pass so a fresh template repo does not nag during setup.
+              emit(stale="false", initialized="false", age_hours="n/a",
+                   newest="none")
+              sys.stderr.write("No live daily records yet — nothing to alarm on.\n")
+              sys.exit(0)
+
+          newest = max(times)
+          age_hours = (now - newest).total_seconds() / 3600.0
+          stale = age_hours > stale_hours
+          emit(stale=str(stale).lower(), initialized="true",
+               age_hours="%.1f" % age_hours,
+               newest=newest.strftime("%Y-%m-%dT%H:%M:%SZ"))
+          sys.stderr.write("Newest report %s is %.1fh old (threshold %.0fh).\n"
+                           % (newest.isoformat(), age_hours, stale_hours))
+          PY
+
+      - name: Reconcile the pinned issue
+        run: |
+          set -euo pipefail
+
+          # Find an existing OPEN switch issue by exact title (idempotent).
+          existing="$(gh issue list --state open --search "in:title ${ISSUE_TITLE}" \
+                        --json number,title \
+                        --jq "map(select(.title == \"${ISSUE_TITLE}\")) | .[0].number // empty")"
+
+          if [ "${{ steps.check.outputs.stale }}" = "true" ]; then
+            body_file="$(mktemp)"
+            {
+              printf '## The automated maintainer has gone quiet\n\n'
+              printf 'The newest daily report is **%s hours** old ' "${{ steps.check.outputs.age_hours }}"
+              printf '(newest record: `%s`), past the %s-hour threshold.\n\n' \
+                     "${{ steps.check.outputs.newest }}" "${STALE_HOURS}"
+              printf 'The desktop fleet has probably stopped publishing — check that it is '
+              printf 'awake, that Anthropic auth has not expired, and that the report job ran.\n\n'
+              printf 'This issue is maintained automatically by the dead-man'"'"'s-switch '
+              printf 'workflow; it will close itself once a fresh report lands.\n'
+            } > "$body_file"
+
+            if [ -n "$existing" ]; then
+              gh issue edit "$existing" --body-file "$body_file"
+              gh issue comment "$existing" \
+                --body "Still stale as of $(date -u +%Y-%m-%dT%H:%M:%SZ) (${{ steps.check.outputs.age_hours }}h old)."
+              echo "Updated existing switch issue #$existing."
+            else
+              new_url="$(gh issue create --title "${ISSUE_TITLE}" --body-file "$body_file")"
+              echo "Opened switch issue: $new_url"
+              new_num="${new_url##*/}"
+              # Best-effort pin (GraphQL); never fail the run if pinning is unavailable.
+              node_id="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${new_num}" --jq .node_id || true)"
+              if [ -n "${node_id:-}" ]; then
+                gh api graphql -f query='mutation($id:ID!){pinIssue(input:{issueId:$id}){issue{number}}}' \
+                  -f id="$node_id" || echo "Pin skipped (already 3 pinned issues, or no permission)."
+              fi
+            fi
+          else
+            # Fresh (or not yet initialised): close any open switch issue.
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" \
+                --body "Report is fresh again as of $(date -u +%Y-%m-%dT%H:%M:%SZ). Closing."
+              gh issue close "$existing" --reason completed
+              echo "Closed switch issue #$existing."
+            else
+              echo "Report fresh; no switch issue to manage."
+            fi
+          fi
+
+      - name: Fail the workflow when stale (this is the email trigger)
+        if: steps.check.outputs.stale == 'true'
+        run: |
+          set -euo pipefail
+          echo "::error::Daily report is ${{ steps.check.outputs.age_hours }}h stale (> ${STALE_HOURS}h). The fleet has likely stopped."
+          exit 1

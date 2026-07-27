@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EpiAware/EpiAwareAgentReports/data/schema/attention.schema.json",
+  "title": "Attention store",
+  "description": "The 'needs a human' system (DESIGN §6.2, §6.3). Validates data/attention/open.json and data/attention/resolved/<year>.json. An item carries ONLY a stable id, org-public URLs, a severity, a state, and an enum-templated next_action (code + args) — NEVER issue-body text, host paths, or tokens (DESIGN §6.3). The file may be a bare array of items or an object wrapping them; both forms validate.",
+  "oneOf": [
+    {
+      "type": "array",
+      "items": { "$ref": "#/$defs/attentionItem" }
+    },
+    {
+      "type": "object",
+      "required": ["items"],
+      "properties": {
+        "schema_version": { "type": "integer", "minimum": 1 },
+        "generated_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/attentionItem" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "attentionItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "repo",
+        "severity",
+        "state",
+        "next_action_code",
+        "nights_open",
+        "first_seen",
+        "last_seen"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*:[^:]+:[0-9]+$",
+          "description": "Stable cross-day dedup key 'kind:repo:number' (DESIGN §6.2)."
+        },
+        "kind": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*$",
+          "description": "What the item is about: pr, issue, design, mention, security, auth, disk, host, budget, deps, funnel ..."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^(EpiAware/[A-Za-z0-9._-]+|host)$",
+          "description": "Fleet repo owning the item, or the sentinel 'host' for machine-level items (auth/disk/funnel)."
+        },
+        "number": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Issue/PR number, or null for host-level items."
+        },
+        "url": {
+          "type": ["string", "null"],
+          "pattern": "^https://github\\.com/EpiAware/",
+          "description": "Renderer boundary: when present MUST be an org-public URL or the build fails (DESIGN §6.5). null for host-level items with no GitHub anchor."
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["blocked", "decision", "review", "fyi"],
+          "description": "blocked(100) > decision(70) > review(40) > fyi(10). Needs-you admits >= review plus anomalous security; fyi is collapsed ops log (DESIGN §6.2)."
+        },
+        "state": {
+          "type": "string",
+          "enum": ["open", "waiting-on-human", "agent-stuck", "needs-human", "resolved"],
+          "description": "waiting-on-human ages but NEVER escalates; only agent-stuck escalates; needs-human is terminal until a human relabels (DESIGN §6.2)."
+        },
+        "next_action_code": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "description": "Enum key into the renderer's templated one-liner map — NOT agent free text (DESIGN §6.2 redteam m4)."
+        },
+        "next_action_args": {
+          "type": "object",
+          "description": "IDs/numbers only, substituted into the templated next_action string.",
+          "additionalProperties": {
+            "type": ["string", "integer", "number", "boolean"]
+          }
+        },
+        "nights_open": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Nights the item has been open; accrual frozen while data/control/snooze.json is active (DESIGN §6.2)."
+        },
+        "first_seen": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "last_seen": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "changed_since_last_build": {
+          "type": "boolean",
+          "description": "Ranks new/changed items first within a severity band (DESIGN §6.2)."
+        },
+        "resolved_reason": {
+          "type": ["string", "null"],
+          "maxLength": 200,
+          "description": "Only on archived items in resolved/<year>.json; templated, not free issue text."
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ts", "event"],
+            "properties": {
+              "ts": {
+                "type": "string",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+              },
+              "event": {
+                "type": "string",
+                "enum": ["raised", "re-raised", "escalated", "resolved", "state-changed"]
+              },
+              "note": { "type": "string", "maxLength": 200 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,937 @@
+#!/usr/bin/env python3
+# poll-mentions — deterministic @epiaware-agent discovery + authorization gate.
+#
+# NO LLM. This is the security gate that decides whether a mention is even
+# scheduled (DESIGN §2.1, §5.4; PAIN-POINTS P10). It:
+#   * REST `since`-polls issue comments, PR review comments, and issue/PR bodies
+#     per fleet repo, with per-repo/per-stream ETags (304s are free), a cursor,
+#     and a 500-entry seen-id ring buffer so edits and re-fetches never retrigger;
+#   * matches @<handle> with a real Markdown parse, OUTSIDE code/quote spans
+#     (bin/lib_mentions), erring toward not firing;
+#   * resolves every principal to a NUMERIC id and authorizes deterministically:
+#     id ∈ (allowlist ∪ CODEOWNERS-ids ∪ team-ids) − denylist, author not a
+#     [bot], comment not edited, author_association ∈ {OWNER,MEMBER} computed
+#     against the CANONICAL org repo (never a fork); CODEOWNERS is fetched from
+#     the default branch via API only and fails closed to the static allowlist;
+#   * emits schema-validated records (enums / numeric IDs / org-public URLs
+#     only — no free-text instruction) as JSONL on stdout and durable files
+#     under $EA_STATE/mentions/, for the LLM reader/actor stage to consume.
+#
+# Every GitHub-sourced value stays inside argv/JSON — nothing is interpolated
+# into a shell (DESIGN §4.10). The GH token is read from the environment and is
+# never logged, never placed on argv, never written to state.
+#
+# Usage:
+#   poll-mentions [--repo OWNER/REPO] [--config PATH] [--auth-users PATH]
+#                 [--state-dir DIR] [--handle NAME] [--max-records N]
+#                 [--log-events] [--dry-run]
+#
+# Environment (only ${EA_ROOT}-relative host paths; see deploy/host.env.example):
+#   GH_TOKEN         installation token (required unless --dry-run)   [secret]
+#   GITHUB_API_URL   API base (default https://api.github.com)        [optional]
+#   REPO_ROOT        code tree root (holds policy/)                   [optional]
+#   EA_STATE         ephemeral state root (default $EA_ROOT/state)    [optional]
+#   EA_ORG           org allowlist (default EpiAware)                 [optional]
+#   EA_HANDLE        bot handle (default epiaware-agent)              [optional]
+#
+# Exit: 0 on a clean poll (even if nothing matched); 2 on config/usage error;
+#       3 if one or more repos hit an unrecoverable API error (others still run).
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import lib_mentions as lm  # noqa: E402
+
+SCHEMA_VERSION = 1
+API_VERSION = "2022-11-28"
+USER_AGENT = "epiaware-agent-poll-mentions"
+SEEN_MAX = 500
+PER_PAGE = 100
+MAX_PAGES_PER_STREAM = 10       # bounds a single repo/stream poll
+MAX_TEAMS_RESOLVED = 20         # bounded team expansion (redteam M9)
+MAX_TEAM_MEMBERS = 500
+DEFAULT_MAX_RECORDS = 200       # hard stop on records emitted per run
+
+SOURCE_ISSUE_COMMENT = "issue_comment"
+SOURCE_REVIEW_COMMENT = "review_comment"
+SOURCE_ISSUE_BODY = "issue_body"
+SOURCE_PR_BODY = "pr_body"
+SOURCES = frozenset({SOURCE_ISSUE_COMMENT, SOURCE_REVIEW_COMMENT,
+                     SOURCE_ISSUE_BODY, SOURCE_PR_BODY})
+
+KIND_TASK = "mention_task"
+KIND_DECLINE = "mention_decline"
+KIND_PRINCIPALS = "principals"
+
+
+def warn(msg):
+    sys.stderr.write("poll-mentions: %s\n" % msg)
+
+
+def die(msg, code=2):
+    warn(msg)
+    sys.exit(code)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256_hex(text):
+    return hashlib.sha256((text or "").encode("utf-8", "replace")).hexdigest()
+
+
+def safe_token(s):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", s)[:180]
+
+
+# ---------------------------------------------------------------------------
+# GitHub read client (ETag-aware, rate-limit-aware, read-only)
+# ---------------------------------------------------------------------------
+
+class Resp:
+    __slots__ = ("status", "headers", "body")
+
+    def __init__(self, status, headers, body):
+        self.status = status
+        self.headers = headers
+        self.body = body
+
+    def json(self):
+        if not self.body:
+            return None
+        return json.loads(self.body.decode("utf-8"))
+
+
+class GitHubReader:
+    def __init__(self, base, token):
+        self.base = base.rstrip("/")
+        self.token = token
+
+    def _request(self, url, etag=None, timeout=30):
+        req = urllib.request.Request(url, method="GET")
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", API_VERSION)
+        req.add_header("User-Agent", USER_AGENT)
+        if self.token:
+            req.add_header("Authorization", "Bearer " + self.token)
+        if etag:
+            req.add_header("If-None-Match", etag)
+        try:
+            r = urllib.request.urlopen(req, timeout=timeout)
+            return Resp(r.status, dict(r.headers), r.read())
+        except urllib.error.HTTPError as e:
+            hdrs = dict(e.headers or {})
+            body = b"" if e.code == 304 else (e.read() or b"")
+            return Resp(e.code, hdrs, body)
+
+    def get(self, url, etag=None):
+        """GET with one bounded retry on secondary-rate-limit / 429."""
+        if url.startswith("/"):
+            url = self.base + url
+        for attempt in range(2):
+            resp = self._request(url, etag=etag)
+            if resp.status in (403, 429):
+                wait = self._rate_limit_wait(resp)
+                if wait > 0 and attempt == 0:
+                    time.sleep(wait)
+                    continue
+            return resp
+        return resp
+
+    @staticmethod
+    def _rate_limit_wait(resp):
+        # Honour Retry-After; else, if the primary limit is exhausted, wait for
+        # reset. Bounded so a stuck limit never hangs the nightly window.
+        ra = resp.headers.get("Retry-After")
+        if ra:
+            try:
+                return min(60, max(0, int(ra)))
+            except ValueError:
+                return 5
+        remaining = resp.headers.get("X-RateLimit-Remaining")
+        reset = resp.headers.get("X-RateLimit-Reset")
+        if remaining == "0" and reset:
+            try:
+                delta = int(reset) - int(time.time())
+                return min(60, max(0, delta))
+            except ValueError:
+                return 0
+        return 0
+
+
+def next_link(resp):
+    link = resp.headers.get("Link")
+    if not link:
+        return None
+    for part in link.split(","):
+        seg = part.split(";")
+        if len(seg) < 2:
+            continue
+        url = seg[0].strip().lstrip("<").rstrip(">")
+        for p in seg[1:]:
+            if p.strip() == 'rel="next"':
+                return url
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Config loading (minimal YAML subset via lib_mentions; no PyYAML dependency)
+# ---------------------------------------------------------------------------
+
+def _as_id(entry):
+    """Coerce an allow/deny entry (int, "123", or {id: 123, ...}) to int|None."""
+    if isinstance(entry, bool):
+        return None
+    if isinstance(entry, int):
+        return entry
+    if isinstance(entry, str) and entry.strip().isdigit():
+        return int(entry.strip())
+    if isinstance(entry, dict):
+        v = entry.get("id")
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+        if isinstance(v, str) and v.strip().isdigit():
+            return int(v.strip())
+    return None
+
+
+def load_repos_config(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = lm.parse_yaml(fh.read())
+    except FileNotFoundError:
+        die("repos config not found: %s" % path)
+    except lm.YamlError as e:
+        die("cannot parse %s: %s" % (path, e))
+    if not isinstance(doc, dict):
+        die("repos config must be a mapping: %s" % path)
+    org = str(doc.get("org") or os.environ.get("EA_ORG") or "EpiAware")
+    handle = str(doc.get("handle") or os.environ.get("EA_HANDLE") or lm.DEFAULT_HANDLE)
+    repos = []
+    for entry in (doc.get("repos") or []):
+        if isinstance(entry, str):
+            name, poll = entry, True
+        elif isinstance(entry, dict):
+            name = entry.get("name") or entry.get("repo")
+            poll = entry.get("poll_mentions", True)
+        else:
+            continue
+        if not name or poll is False:
+            continue
+        name = str(name)
+        if not name.startswith(org + "/"):
+            warn("skipping non-%s repo in config: %s" % (org, name))
+            continue
+        repos.append(name)
+    return org, handle, repos
+
+
+def load_authz_lists(path):
+    """Return (allowlist_ids:set, denylist_ids:set, team_slugs:list)."""
+    allow, deny, teams = set(), set(), []
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = lm.parse_yaml(fh.read())
+    except FileNotFoundError:
+        warn("authorized-users file not found (%s) — allowlist empty, "
+             "authority via CODEOWNERS/teams only" % path)
+        return allow, deny, teams
+    except lm.YamlError as e:
+        die("cannot parse %s: %s" % (path, e))
+    if isinstance(doc, list):
+        doc = {"allowlist": doc}
+    if not isinstance(doc, dict):
+        return allow, deny, teams
+    for key in ("allowlist", "authorized", "users"):
+        for entry in (doc.get(key) or []):
+            i = _as_id(entry)
+            if i is not None:
+                allow.add(i)
+    for key in ("denylist", "deny", "blocked"):
+        for entry in (doc.get(key) or []):
+            i = _as_id(entry)
+            if i is not None:
+                deny.add(i)
+    for t in (doc.get("teams") or []):
+        if isinstance(t, str) and "/" in t:
+            teams.append(t)
+    return allow, deny, teams
+
+
+# ---------------------------------------------------------------------------
+# Per-repo cursor / seen-id state (durable, atomic)
+# ---------------------------------------------------------------------------
+
+def state_paths(state_dir, repo):
+    tok = safe_token(repo)
+    return {
+        "cursor": os.path.join(state_dir, "cursor-%s.json" % tok),
+        "principals": os.path.join(state_dir, "principals-%s.json" % tok),
+        "tasks_dir": os.path.join(state_dir, "tasks"),
+    }
+
+
+def load_cursor(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    data.setdefault("streams", {})
+    data.setdefault("seen", [])
+    return data
+
+
+def new_cursor(baseline_iso):
+    return {
+        "version": 1,
+        "streams": {
+            SOURCE_ISSUE_COMMENT: {"since": baseline_iso, "etag": None},
+            SOURCE_REVIEW_COMMENT: {"since": baseline_iso, "etag": None},
+            "issues": {"since": baseline_iso, "etag": None},
+        },
+        "seen": [],
+    }
+
+
+def atomic_write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def max_iso(a, b):
+    if not a:
+        return b
+    if not b:
+        return a
+    return a if a >= b else b
+
+
+# ---------------------------------------------------------------------------
+# Authorization resolution (network: CODEOWNERS + team members)
+# ---------------------------------------------------------------------------
+
+def fetch_repo_meta(gh, repo):
+    resp = gh.get("/repos/%s" % repo)
+    if resp.status != 200:
+        return None
+    j = resp.json() or {}
+    return {"id": j.get("id"), "default_branch": j.get("default_branch") or "main",
+            "full_name": j.get("full_name") or repo}
+
+
+def fetch_codeowners_text(gh, repo, ref):
+    # DESIGN §5.4: default branch, via API only — never a PR head / fork.
+    for path in ("CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"):
+        url = "/repos/%s/contents/%s?ref=%s" % (
+            repo, urllib.parse.quote(path), urllib.parse.quote(ref))
+        resp = gh.get(url)
+        if resp.status == 200:
+            j = resp.json() or {}
+            if (j.get("encoding") == "base64") and j.get("content"):
+                try:
+                    return base64.b64decode(j["content"]).decode("utf-8", "replace")
+                except Exception:
+                    return None
+        elif resp.status not in (404,):
+            # transient/permission error → treat as unavailable (fail closed)
+            return None
+    return None
+
+
+def resolve_login_id(gh, login, cache):
+    if login in cache:
+        return cache[login]
+    resp = gh.get("/users/%s" % urllib.parse.quote(login))
+    uid = None
+    if resp.status == 200:
+        j = resp.json() or {}
+        v = j.get("id")
+        uid = v if isinstance(v, int) else None
+    cache[login] = uid
+    return uid
+
+
+def resolve_team_members(gh, org, slug):
+    ids = set()
+    url = "/orgs/%s/teams/%s/members?per_page=%d" % (
+        urllib.parse.quote(org), urllib.parse.quote(slug), PER_PAGE)
+    pages = 0
+    while url and pages < MAX_PAGES_PER_STREAM and len(ids) < MAX_TEAM_MEMBERS:
+        resp = gh.get(url)
+        if resp.status != 200:
+            return None  # unavailable → caller decides (contributes nothing)
+        for m in (resp.json() or []):
+            v = m.get("id")
+            if isinstance(v, int):
+                ids.add(v)
+        url = next_link(resp)
+        pages += 1
+    return ids
+
+
+def build_authz(gh, org, repo, meta, allow_ids, deny_ids, cfg_team_slugs,
+                login_cache):
+    """Resolve the AuthzConfig for one repo and the enumerated principal set."""
+    codeowner_ids = None
+    co_available = False
+    resolved_teams = []
+    if meta:
+        text = fetch_codeowners_text(gh, repo, meta["default_branch"])
+        if text is not None:
+            co_available = True
+            owners = lm.parse_codeowners(text)
+            ids = set()
+            for user in sorted(owners.users):
+                uid = resolve_login_id(gh, user, login_cache)
+                if uid is not None:
+                    ids.add(uid)
+            # teams referenced in CODEOWNERS also grant authority (bounded)
+            co_team_slugs = []
+            for team in sorted(owners.teams):
+                t_org, _, slug = team.partition("/")
+                if t_org == org and slug:
+                    co_team_slugs.append(slug)
+            for slug in co_team_slugs[:MAX_TEAMS_RESOLVED]:
+                members = resolve_team_members(gh, org, slug)
+                if members:
+                    ids |= members
+                    resolved_teams.append("codeowners:%s/%s" % (org, slug))
+            codeowner_ids = ids
+
+    # teams named directly in authorized-users.yaml (preferred authority — M9)
+    team_ids = set()
+    for team in cfg_team_slugs[:MAX_TEAMS_RESOLVED]:
+        t_org, _, slug = team.partition("/")
+        if t_org != org or not slug:
+            continue
+        members = resolve_team_members(gh, org, slug)
+        if members:
+            team_ids |= members
+            resolved_teams.append("policy:%s/%s" % (org, slug))
+
+    cfg = lm.AuthzConfig(
+        allowlist_ids=frozenset(allow_ids),
+        denylist_ids=frozenset(deny_ids),
+        team_ids=frozenset(team_ids),
+        codeowner_ids=(frozenset(codeowner_ids) if codeowner_ids is not None else None),
+    )
+    return cfg, co_available, resolved_teams
+
+
+# ---------------------------------------------------------------------------
+# Record building + validation (enums / IDs / org URLs only)
+# ---------------------------------------------------------------------------
+
+def validate_record(rec, org):
+    """Fail-closed record validator. Returns None if ok, else a reason string."""
+    kind = rec.get("kind")
+    if kind not in (KIND_TASK, KIND_DECLINE, KIND_PRINCIPALS):
+        return "bad kind"
+    if kind == KIND_PRINCIPALS:
+        if not isinstance(rec.get("principal_ids"), list):
+            return "principal_ids not a list"
+        if not all(isinstance(x, int) for x in rec["principal_ids"]):
+            return "non-int principal id"
+        return None
+    if rec.get("source") not in SOURCES:
+        return "bad source"
+    if rec.get("decision") not in lm.DECISIONS:
+        return "bad decision"
+    if rec.get("author_association") not in lm.KNOWN_ASSOCIATIONS:
+        return "unknown author_association"
+    if not isinstance(rec.get("author_id"), int):
+        return "author_id not int"
+    if not isinstance(rec.get("issue_number"), int):
+        return "issue_number not int"
+    if not lm.is_org_url(rec.get("html_url", ""), org):
+        return "html_url not an org github.com URL"
+    if rec.get("reason_code") not in _all_reason_codes():
+        return "bad reason_code"
+    for mv in rec.get("matched_via", []):
+        if mv not in lm.MATCH_SOURCES:
+            return "bad matched_via"
+    return None
+
+
+def _all_reason_codes():
+    return frozenset({
+        lm.REASON_ALLOWLIST, lm.REASON_CODEOWNER, lm.REASON_TEAM,
+        lm.REASON_AUTHOR_IS_BOT, lm.REASON_COMMENT_EDITED, lm.REASON_DENYLISTED,
+        lm.REASON_NOT_ORG_MEMBER, lm.REASON_NOT_AUTHORIZED,
+    })
+
+
+def build_record(org, repo, repo_id, source, issue_number, comment_id,
+                 html_url, body, principal, result):
+    kind = KIND_TASK if result.decision == lm.DECISION_AUTHORIZED else KIND_DECLINE
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "kind": kind,
+        "generated_at": now_iso(),
+        "repo": repo,
+        "repo_id": repo_id if isinstance(repo_id, int) else None,
+        "source": source,
+        "issue_number": int(issue_number),
+        "comment_id": int(comment_id) if comment_id is not None else None,
+        "html_url": html_url,
+        "body_sha256": sha256_hex(body),  # re-fetch/tamper check at execution (§5.4)
+        "author_id": int(principal.author_id),
+        "author_login": principal.author_login,     # display only; id is authority
+        "author_association": principal.author_association,
+        "decision": result.decision,
+        "reason_code": result.reason_code,
+        "matched_via": list(result.matched_via),
+        "created_at": principal.created_at,
+        "detected_at": now_iso(),
+        # actor stage should re-fetch by (repo, comment_id/issue_number) and
+        # abort if body_sha256 no longer matches (edits never execute).
+    }
+
+
+# ---------------------------------------------------------------------------
+# Candidate discovery per stream
+# ---------------------------------------------------------------------------
+
+def principal_from_comment(c):
+    user = c.get("user") or {}
+    return lm.Principal(
+        author_id=user.get("id") if isinstance(user.get("id"), int) else -1,
+        author_login=str(user.get("login") or ""),
+        author_type=str(user.get("type") or "User"),
+        author_association=str(c.get("author_association") or "NONE").upper(),
+        created_at=str(c.get("created_at") or ""),
+        updated_at=str(c.get("updated_at") or ""),
+    )
+
+
+def principal_from_issue(it):
+    # For bodies the REST updated_at is bumped by comments/labels, so it is NOT
+    # a reliable body-edit signal; we neutralise it here and rely on the
+    # structural "new issue only" gate instead. TODO(v2): cross-check the body's
+    # GraphQL userContentEdits to reject third-party-edited new-issue bodies.
+    user = it.get("user") or {}
+    created = str(it.get("created_at") or "")
+    return lm.Principal(
+        author_id=user.get("id") if isinstance(user.get("id"), int) else -1,
+        author_login=str(user.get("login") or ""),
+        author_type=str(user.get("type") or "User"),
+        author_association=str(it.get("author_association") or "NONE").upper(),
+        created_at=created,
+        updated_at=created,
+    )
+
+
+def poll_comment_stream(gh, repo, endpoint, stream_key, since, etag, handle):
+    """Yield (candidate_dict) for comments matching the handle since `since`.
+
+    Returns (candidates, new_etag, max_updated, not_modified).
+    """
+    q = urllib.parse.urlencode({
+        "since": since, "sort": "updated", "direction": "asc",
+        "per_page": PER_PAGE})
+    url = "/repos/%s/%s?%s" % (repo, endpoint, q)
+    candidates, new_etag, max_updated = [], etag, since
+    pages = 0
+    first = True
+    while url and pages < MAX_PAGES_PER_STREAM:
+        resp = gh.get(url, etag=etag if first else None)
+        if first and resp.status == 304:
+            return [], etag, since, True
+        first = False
+        if resp.status != 200:
+            raise RuntimeError("%s stream HTTP %d" % (stream_key, resp.status))
+        new_etag = resp.headers.get("ETag", new_etag)
+        for c in (resp.json() or []):
+            upd = str(c.get("updated_at") or "")
+            max_updated = max_iso(max_updated, upd)
+            body = c.get("body") or ""
+            if not lm.mention_present(body, handle):
+                continue
+            candidates.append({
+                "id": c.get("id"),
+                "issue_number": _issue_number_from_comment(c),
+                "html_url": c.get("html_url") or "",
+                "body": body,
+                "principal": principal_from_comment(c),
+            })
+        url = next_link(resp)
+        pages += 1
+    return candidates, new_etag, max_updated, False
+
+
+def _issue_number_from_comment(c):
+    # issue comments: issue_url .../issues/{n}; review comments: pull_request_url
+    for key in ("issue_url", "pull_request_url"):
+        u = c.get(key)
+        if u:
+            m = re.search(r"/(?:issues|pulls)/(\d+)$", u)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def poll_body_stream(gh, repo, since, etag, handle, prev_since):
+    """Yield body candidates for issues/PRs CREATED since prev_since (new only).
+
+    Returns (candidates, new_etag, max_updated, not_modified).
+    """
+    q = urllib.parse.urlencode({
+        "since": since, "sort": "updated", "direction": "asc",
+        "state": "all", "per_page": PER_PAGE})
+    url = "/repos/%s/issues?%s" % (repo, q)
+    candidates, new_etag, max_updated = [], etag, since
+    pages = 0
+    first = True
+    while url and pages < MAX_PAGES_PER_STREAM:
+        resp = gh.get(url, etag=etag if first else None)
+        if first and resp.status == 304:
+            return [], etag, since, True
+        first = False
+        if resp.status != 200:
+            raise RuntimeError("issues stream HTTP %d" % resp.status)
+        new_etag = resp.headers.get("ETag", new_etag)
+        for it in (resp.json() or []):
+            upd = str(it.get("updated_at") or "")
+            created = str(it.get("created_at") or "")
+            max_updated = max_iso(max_updated, upd)
+            # Fire on a body mention only for genuinely NEW items (created after
+            # our previous cursor); this excludes edits to old bodies and items
+            # that merely gained a comment. Errs toward not firing (§4.10).
+            if prev_since and created < prev_since:
+                continue
+            body = it.get("body") or ""
+            if not lm.mention_present(body, handle):
+                continue
+            is_pr = "pull_request" in it
+            candidates.append({
+                "id": None,
+                "issue_number": it.get("number"),
+                "html_url": it.get("html_url") or "",
+                "body": body,
+                "principal": principal_from_issue(it),
+                "source": SOURCE_PR_BODY if is_pr else SOURCE_ISSUE_BODY,
+            })
+        url = next_link(resp)
+        pages += 1
+    return candidates, new_etag, max_updated, False
+
+
+# ---------------------------------------------------------------------------
+# Emission
+# ---------------------------------------------------------------------------
+
+class Emitter:
+    def __init__(self, org, tasks_dir, log_events):
+        self.org = org
+        self.tasks_dir = tasks_dir
+        self.log_events = log_events
+        self.count = 0
+
+    def emit(self, rec):
+        reason = validate_record(rec, self.org)
+        if reason is not None:
+            # Fail closed: never schedule/act on an invalid record.
+            warn("dropping invalid record (%s): repo=%s source=%s"
+                 % (reason, rec.get("repo"), rec.get("source")))
+            return False
+        sys.stdout.write(json.dumps(rec, sort_keys=True) + "\n")
+        sys.stdout.flush()
+        if rec["kind"] == KIND_TASK:
+            self._persist_task(rec)
+        if self.log_events and rec["kind"] == KIND_DECLINE:
+            self._log_decline(rec)
+        self.count += 1
+        return True
+
+    def _persist_task(self, rec):
+        try:
+            os.makedirs(self.tasks_dir, exist_ok=True)
+            ident = rec.get("comment_id") or ("body-%d" % rec["issue_number"])
+            name = "%s-%s-%s.json" % (safe_token(rec["repo"]), rec["source"], ident)
+            atomic_write_json(os.path.join(self.tasks_dir, name), rec)
+        except OSError as e:
+            warn("could not persist task record: %s" % e)
+
+    def _log_decline(self, rec):
+        # Best-effort: forward a mention_declined event to the sanctioned
+        # reporter if it is on PATH. Never fatal, never blocks the poll.
+        import shutil
+        import subprocess
+        exe = shutil.which("log-event")
+        if not exe:
+            return
+        try:
+            subprocess.run(
+                [exe, "mention_declined",
+                 "repo=%s" % rec["repo"],
+                 "decision=%s" % rec["decision"],
+                 "author_id=%d" % rec["author_id"]],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Per-repo poll
+# ---------------------------------------------------------------------------
+
+def poll_repo(gh, org, repo, handle, allow_ids, deny_ids, cfg_team_slugs,
+              state_dir, emitter, login_cache):
+    paths = state_paths(state_dir, repo)
+    cursor = load_cursor(paths["cursor"])
+    baseline = now_iso()
+    first_run = cursor is None
+    if first_run:
+        # Establish a baseline; never replay history on install (§5.4).
+        cursor = new_cursor(baseline)
+        atomic_write_json(paths["cursor"], cursor)
+        warn("%s: first run — baseline set, no historical backfill" % repo)
+        # still resolve + record the principal set for audit
+        meta = fetch_repo_meta(gh, repo)
+        _emit_principals(gh, org, repo, meta, allow_ids, deny_ids,
+                         cfg_team_slugs, login_cache, emitter, paths)
+        return
+
+    meta = fetch_repo_meta(gh, repo)
+    repo_id = meta["id"] if meta else None
+    cfg, co_available, resolved_teams = build_authz(
+        gh, org, repo, meta, allow_ids, deny_ids, cfg_team_slugs, login_cache)
+    if not co_available:
+        warn("%s: CODEOWNERS unavailable — failing closed to static allowlist"
+             % repo)
+
+    principal_ids = _emit_principals_from_cfg(
+        org, repo, cfg, co_available, resolved_teams, emitter, paths)
+
+    seen = list(cursor.get("seen") or [])
+    streams = cursor.get("streams") or {}
+
+    def stream_state(key):
+        st = streams.get(key) or {}
+        return st.get("since") or baseline, st.get("etag")
+
+    # ---- issue comments ----
+    ic_since, ic_etag = stream_state(SOURCE_ISSUE_COMMENT)
+    _run_comment_stream(
+        gh, repo, "issues/comments", SOURCE_ISSUE_COMMENT, ic_since, ic_etag,
+        handle, "ic", cfg, org, repo_id, seen, streams, emitter)
+
+    # ---- review comments ----
+    rc_since, rc_etag = stream_state(SOURCE_REVIEW_COMMENT)
+    _run_comment_stream(
+        gh, repo, "pulls/comments", SOURCE_REVIEW_COMMENT, rc_since, rc_etag,
+        handle, "rc", cfg, org, repo_id, seen, streams, emitter)
+
+    # ---- issue / PR bodies ----
+    # DISABLED IN v1 (fail closed). REST gives no reliable "was this body edited,
+    # and by whom" signal, so a write-access third party could edit an authorized
+    # author's brand-new issue body to launder a command onto the trusted author
+    # field before the poll sees it (PAIN-POINTS P10, integration-review minor 1).
+    # The comment and review-comment surfaces above ARE fully edit-protected
+    # (lm._was_edited), so v1 only accepts commands from comments — tag the bot in
+    # a COMMENT, not the issue body (documented in CONTRIBUTING.md). Re-enable in
+    # v2 once poll_body_stream cross-checks the body's GraphQL userContentEdits.
+    if os.environ.get("EA_ENABLE_BODY_MENTIONS") == "1":     # off by default in v1
+        is_since, is_etag = stream_state("issues")
+        try:
+            cands, new_etag, max_upd, not_mod = poll_body_stream(
+                gh, repo, is_since, is_etag, handle, is_since)
+        except RuntimeError as e:
+            warn("%s: %s" % (repo, e))
+            cands, new_etag, max_upd, not_mod = [], is_etag, is_since, True
+        if not not_mod:
+            for cand in cands:
+                key = "body:%d" % cand["issue_number"]
+                if key in seen:
+                    continue
+                seen[:] = lm.ring_add(seen, key, SEEN_MAX)
+                _authorize_and_emit(cand, cand["source"], cfg, org, repo, repo_id,
+                                    emitter)
+            streams["issues"] = {"since": max_upd, "etag": new_etag}
+
+    cursor["seen"] = seen
+    cursor["streams"] = streams
+    atomic_write_json(paths["cursor"], cursor)
+
+
+def _run_comment_stream(gh, repo, endpoint, source, since, etag, handle,
+                        prefix, cfg, org, repo_id, seen, streams, emitter):
+    try:
+        cands, new_etag, max_upd, not_mod = poll_comment_stream(
+            gh, repo, endpoint, source, since, etag, handle)
+    except RuntimeError as e:
+        warn("%s: %s" % (repo, e))
+        return
+    if not_mod:
+        return
+    for cand in cands:
+        cid = cand["id"]
+        if cid is None or cand["issue_number"] is None:
+            continue
+        key = "%s:%d" % (prefix, cid)
+        if key in seen:
+            continue  # already handled → edits/re-fetches never retrigger
+        seen[:] = lm.ring_add(seen, key, SEEN_MAX)
+        _authorize_and_emit(cand, source, cfg, org, repo, repo_id, emitter,
+                            comment_id=cid)
+    streams[source] = {"since": max_upd, "etag": new_etag}
+
+
+def _authorize_and_emit(cand, source, cfg, org, repo, repo_id, emitter,
+                        comment_id=None):
+    principal = cand["principal"]
+    if principal.author_id < 0:
+        return  # no numeric id → cannot authorize by id; drop (fail closed)
+    if not lm.is_org_url(cand["html_url"], org):
+        warn("%s: dropping candidate with non-org url" % repo)
+        return
+    result = lm.authorize(principal, cfg)
+    rec = build_record(org, repo, repo_id, source, cand["issue_number"],
+                       comment_id, cand["html_url"], cand["body"],
+                       principal, result)
+    emitter.emit(rec)
+
+
+def _emit_principals_from_cfg(org, repo, cfg, co_available, resolved_teams,
+                             emitter, paths):
+    ids = sorted(lm.authorized_id_set(cfg))
+    rec = {
+        "schema_version": SCHEMA_VERSION,
+        "kind": KIND_PRINCIPALS,
+        "generated_at": now_iso(),
+        "repo": repo,
+        "principal_ids": ids,           # enumerated for review (redteam M9)
+        "codeowners_available": bool(co_available),
+        "resolved_teams": resolved_teams,
+        "denylist_ids": sorted(cfg.denylist_ids),
+    }
+    emitter.emit(rec)
+    try:
+        atomic_write_json(paths["principals"], rec)
+    except OSError:
+        pass
+    return ids
+
+
+def _emit_principals(gh, org, repo, meta, allow_ids, deny_ids, cfg_team_slugs,
+                     login_cache, emitter, paths):
+    cfg, co_available, resolved_teams = build_authz(
+        gh, org, repo, meta, allow_ids, deny_ids, cfg_team_slugs, login_cache)
+    _emit_principals_from_cfg(org, repo, cfg, co_available, resolved_teams,
+                              emitter, paths)
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+def main(argv):
+    ap = argparse.ArgumentParser(
+        prog="poll-mentions",
+        description="Deterministic @epiaware-agent discovery + authorization "
+                    "gate (no LLM).")
+    ap.add_argument("--repo", help="poll only this OWNER/REPO (must be in config)")
+    ap.add_argument("--config", help="path to policy/repos.yaml")
+    ap.add_argument("--auth-users", help="path to policy/authorized-users.yaml")
+    ap.add_argument("--state-dir", help="mentions state dir (default "
+                    "$EA_STATE/mentions)")
+    ap.add_argument("--handle", help="override bot handle")
+    ap.add_argument("--max-records", type=int, default=DEFAULT_MAX_RECORDS)
+    ap.add_argument("--log-events", action="store_true",
+                    help="best-effort forward mention_declined to log-event")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="load + validate config and print the plan; no network")
+    args = ap.parse_args(argv)
+
+    repo_root = os.environ.get("REPO_ROOT") or os.path.dirname(_HERE)
+    ea_state = os.environ.get("EA_STATE") or os.path.join(
+        os.environ.get("EA_ROOT", repo_root), "state")
+    config_path = args.config or os.path.join(repo_root, "policy", "repos.yaml")
+    auth_path = args.auth_users or os.path.join(
+        repo_root, "policy", "authorized-users.yaml")
+    state_dir = args.state_dir or os.path.join(ea_state, "mentions")
+
+    org, handle, repos = load_repos_config(config_path)
+    if args.handle:
+        handle = args.handle
+    allow_ids, deny_ids, team_slugs = load_authz_lists(auth_path)
+
+    if args.repo:
+        if args.repo not in repos:
+            die("--repo %s is not an enabled repo in %s" % (args.repo, config_path))
+        repos = [args.repo]
+
+    if not repos:
+        warn("no repos to poll")
+        return 0
+
+    if args.dry_run:
+        plan = {
+            "org": org, "handle": handle, "repos": repos,
+            "allowlist_count": len(allow_ids), "denylist_count": len(deny_ids),
+            "teams": team_slugs, "state_dir": state_dir,
+            "config": config_path, "auth_users": auth_path,
+        }
+        sys.stdout.write(json.dumps({"kind": "plan", **plan}, indent=2,
+                                    sort_keys=True) + "\n")
+        return 0
+
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if not token:
+        die("GH_TOKEN not set (required unless --dry-run)")
+    base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    gh = GitHubReader(base, token)
+
+    os.makedirs(state_dir, exist_ok=True)
+    emitter = Emitter(org, os.path.join(state_dir, "tasks"), args.log_events)
+    login_cache = {}
+    had_error = False
+
+    for repo in repos:
+        if emitter.count >= args.max_records:
+            warn("max-records (%d) reached — stopping" % args.max_records)
+            break
+        # canonical org repo only; never a fork context (redteam m6)
+        if not repo.startswith(org + "/"):
+            warn("refusing non-%s repo: %s" % (org, repo))
+            continue
+        try:
+            poll_repo(gh, org, repo, handle, allow_ids, deny_ids, team_slugs,
+                      state_dir, emitter, login_cache)
+        except urllib.error.URLError as e:
+            warn("%s: network error: %s" % (repo, e))
+            had_error = True
+        except Exception as e:  # one bad repo must not sink the rest
+            warn("%s: unexpected error: %s" % (repo, e))
+            had_error = True
+
+    return 3 if had_error else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

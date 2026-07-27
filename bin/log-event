@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# log-event — append ONE validated JSONL event to the day's event log. This is
+# the ONLY sanctioned way for any job to report what it did (DESIGN §6.1); the
+# 06:00 reporter aggregates these deterministically and one Haiku call narrates.
+#
+# The event vocabulary is CLOSED (DESIGN §6.1). An unknown type, a missing
+# required field, an out-of-range enum, or any secret-looking value is refused
+# rather than written, so the reports pipeline can trust the stream.
+#
+# Usage:
+#   log-event TYPE [key=value ...]
+#   log-event --json '{"type": "...", ...}'
+#   echo '{...}' | log-event --stdin-json
+#
+# Values in key=value are JSON-parsed when possible (so runs=2 -> int 2,
+# repo=EpiAware/EpiNow2 -> string). Timestamp and, when present in the
+# environment, EA_JOB / EA_JOB_RUN_ID are stamped automatically.
+#
+# Exit: 0 written; 2 usage/validation error; 3 refused (secret in payload).
+
+import json
+import os
+import re
+import sys
+from datetime import datetime, date
+
+# --- closed event vocabulary (DESIGN §6.1) ---------------------------------
+EVENT_TYPES = {
+    "job_started", "job_finished", "job_failed",
+    "issue_triaged", "label_applied", "design_posted",
+    "pr_opened", "pr_updated", "pr_ready", "pr_merged",
+    "ci_fixed", "comment_posted",
+    "mention_handled", "mention_declined",
+    "attention_raise", "attention_resolve",
+    "observation", "usage_sample",
+}
+
+# minimal required fields so the aggregator always has what it needs
+REQUIRED = {
+    "job_started":   ["job"],
+    "job_finished":  ["job"],
+    "job_failed":    ["job"],
+    "issue_triaged": ["repo", "number"],
+    "label_applied": ["repo", "number", "label"],
+    "design_posted": ["repo", "number"],
+    "pr_opened":     ["repo", "number"],
+    "pr_updated":    ["repo", "number"],
+    "pr_ready":      ["repo", "number"],
+    "pr_merged":     ["repo", "number"],
+    "ci_fixed":      ["repo", "number"],
+    "comment_posted":["repo", "number"],
+    "mention_handled":  ["repo", "number"],
+    "mention_declined": ["repo"],
+    "attention_raise":  ["id", "severity"],
+    "attention_resolve":["id"],
+    "observation":   ["category", "repos", "note"],
+    "usage_sample":  ["tier"],
+}
+
+SEVERITIES = {"blocked", "decision", "review", "fyi"}
+OBS_CATEGORIES = {
+    "convention-divergence", "recurring-ci-failure", "doc-gap",
+    "api-inconsistency", "tooling-gap",
+}
+
+# secret tripwire — an event must NEVER carry a credential (DESIGN §4.7). This
+# duplicates redact-outbound as a host-side backstop on the reporting seam.
+SECRET_RE = re.compile(
+    r"(gh[psuor]_[A-Za-z0-9]{20,})"
+    r"|(github_pat_[A-Za-z0-9_]{20,})"
+    r"|(sk-ant-[A-Za-z0-9_-]{16,})"
+    r"|(AKIA[0-9A-Z]{16})"
+    r"|(-----BEGIN[A-Z ]*PRIVATE KEY-----)"
+)
+
+
+def fail(msg, code=2):
+    sys.stderr.write("log-event: %s\n" % msg)
+    sys.exit(code)
+
+
+def parse_value(raw):
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return raw
+
+
+def build_from_pairs(argv):
+    if not argv:
+        fail("no event type given")
+    etype = argv[0]
+    ev = {}
+    for item in argv[1:]:
+        if "=" not in item:
+            fail("expected key=value, got: %s" % item)
+        key, raw = item.split("=", 1)
+        if not key:
+            fail("empty key in: %s" % item)
+        ev[key] = parse_value(raw)
+    ev["type"] = etype
+    return ev
+
+
+def validate(ev):
+    etype = ev.get("type")
+    if etype not in EVENT_TYPES:
+        fail("unknown event type: %r (closed vocabulary, DESIGN §6.1)" % etype)
+    for field in REQUIRED.get(etype, []):
+        if field not in ev or ev[field] in (None, "", []):
+            fail("event %s requires field %r" % (etype, field))
+    if etype == "attention_raise" and ev["severity"] not in SEVERITIES:
+        fail("severity must be one of %s" % sorted(SEVERITIES))
+    if etype == "observation":
+        if ev["category"] not in OBS_CATEGORIES:
+            fail("observation category must be one of %s" % sorted(OBS_CATEGORIES))
+        if not isinstance(ev["repos"], list) or len(ev["repos"]) < 1:
+            fail("observation.repos must be a non-empty list")
+    # secret backstop over the whole serialized payload
+    if SECRET_RE.search(json.dumps(ev, ensure_ascii=False)):
+        fail("refusing event: payload matches a secret pattern", code=3)
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        sys.stderr.write(__doc__ or "")
+        sys.exit(0 if args[:1] in (["-h"], ["--help"]) else 2)
+
+    if args[0] == "--json":
+        if len(args) != 2:
+            fail("--json takes exactly one JSON object argument")
+        try:
+            ev = json.loads(args[1])
+        except ValueError as e:
+            fail("invalid --json: %s" % e)
+        if not isinstance(ev, dict):
+            fail("--json must be a JSON object")
+    elif args[0] == "--stdin-json":
+        try:
+            ev = json.loads(sys.stdin.read())
+        except ValueError as e:
+            fail("invalid stdin JSON: %s" % e)
+        if not isinstance(ev, dict):
+            fail("stdin JSON must be an object")
+    else:
+        ev = build_from_pairs(args)
+
+    validate(ev)
+
+    # stamp metadata (do not let the caller override the authoritative ts)
+    now = datetime.now().astimezone()
+    ev["ts"] = now.isoformat(timespec="seconds")
+    if os.environ.get("EA_JOB") and "job" not in ev:
+        ev["job"] = os.environ["EA_JOB"]
+    if os.environ.get("EA_JOB_RUN_ID") and "run_id" not in ev:
+        ev["run_id"] = os.environ["EA_JOB_RUN_ID"]
+
+    # serialize to a single line (no embedded newlines)
+    line = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+    if "\n" in line or "\r" in line:
+        fail("refusing event with embedded newline")
+
+    ea_root = os.environ.get("EA_ROOT")
+    if not ea_root:
+        fail("EA_ROOT must be set (see deploy/host.env.example)")
+    events_dir = os.environ.get("EA_EVENTS") or os.path.join(ea_root, "state", "events")
+    os.makedirs(events_dir, exist_ok=True)
+
+    day = date.today().isoformat()
+    path = os.path.join(events_dir, "%s.jsonl" % day)
+    lockpath = os.path.join(events_dir, ".lock")
+
+    import fcntl
+    with open(lockpath, "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+
+if __name__ == "__main__":
+    main()

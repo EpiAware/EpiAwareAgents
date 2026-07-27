@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# harness/adapters/claude-code — map the harness contract (harness/INTERFACE.md)
+# onto the PINNED `claude -p --output-format json` CLI (DESIGN §8, §7.1).
+#
+# Responsibilities:
+#   * resolve EA_TIER -> a concrete model id via policy/models.yaml — the ONLY
+#     place a model id is dereferenced besides that file (DESIGN §7.1);
+#   * select the role tool-profile (reader/actor/reviewer) as allow/deny lists,
+#     and deny merge/auto-merge + destructive issue verbs for EVERY role;
+#   * point the run at the checked-in .claude/settings.json (native OS-level
+#     sandbox + PreToolUse hooks — DESIGN §4.4, §8);
+#   * set --max-turns / --effort / timeout from the env;
+#   * feed the task record on STDIN (never argv — no GitHub-sourced text is ever
+#     string-interpolated into a command, DESIGN §4.10);
+#   * translate the backend JSON into $EA_WORKDIR/.ea-result.json and the
+#     0/10/20/30 exit codes.
+#
+# If the CLI is ever swapped for the Agent SDK, ONLY this file changes.
+
+set -euo pipefail
+
+# exit 20 == harness-error (mis-config / backend crash), per INTERFACE.md §3.
+die() { printf 'adapter/claude-code: %s\n' "$*" >&2; exit 20; }
+
+# --- locate ourselves and the repo root ------------------------------------
+SELF="$(readlink -f -- "$0")"
+ADAPTER_DIR="$(cd -- "$(dirname -- "$SELF")" && pwd)"   # …/harness/adapters
+HARNESS_DIR="$(dirname -- "$ADAPTER_DIR")"              # …/harness
+REPO_ROOT="$(dirname -- "$HARNESS_DIR")"                # repo root (or /harness in-container)
+
+MODELS_YAML="$REPO_ROOT/policy/models.yaml"
+SETTINGS_JSON="$REPO_ROOT/.claude/settings.json"
+
+# --- required env ----------------------------------------------------------
+: "${EA_TIER:?EA_TIER required (low|mid|high)}"
+: "${EA_ROLE:?EA_ROLE required (reader|actor|reviewer)}"
+EA_WORKDIR="${EA_WORKDIR:-$PWD}"
+EA_AUTH_MODE="${EA_AUTH_MODE:-subscription}"
+EA_PERMISSION_MODE="${EA_PERMISSION_MODE:-default}"
+RESULT_FILE="$EA_WORKDIR/.ea-result.json"
+
+[ -d "$EA_WORKDIR" ] || die "EA_WORKDIR does not exist: $EA_WORKDIR"
+[ -r "$MODELS_YAML" ] || die "policy/models.yaml not readable: $MODELS_YAML"
+command -v claude >/dev/null 2>&1 || die "'claude' CLI not found on PATH"
+command -v python3 >/dev/null 2>&1 || die "python3 not found on PATH"
+
+# --- resolve EA_TIER -> model id via policy/models.yaml --------------------
+# models.yaml is a flat `tier: id` mapping (DESIGN §7.1). We also tolerate a
+# nested `tier:\n  id: <id>` form. No YAML library (stdlib-only): a tolerant
+# line scan is enough for this tiny, fully-controlled file.
+resolve_model() {
+  # $1 = tier key
+  awk -v key="$1" '
+    # strip inline comments outside of the (id-only) value handling
+    { line = $0 }
+    # match "key:" possibly with a value on the same line
+    $0 ~ "^[[:space:]]*"key"[[:space:]]*:" {
+      # take everything after the first colon
+      sub("^[[:space:]]*"key"[[:space:]]*:[[:space:]]*", "", line)
+      sub(/[[:space:]]*#.*$/, "", line)          # drop trailing comment
+      gsub(/^["'\'']|["'\'']$/, "", line)         # strip surrounding quotes
+      gsub(/[[:space:]]+$/, "", line)
+      if (line != "") { print line; exit }
+      infield = 1; next                            # nested form: look for id:
+    }
+    infield && $0 ~ "^[[:space:]]*id[[:space:]]*:" {
+      sub(/^[[:space:]]*id[[:space:]]*:[[:space:]]*/, "", line)
+      sub(/[[:space:]]*#.*$/, "", line)
+      gsub(/^["'\'']|["'\'']$/, "", line)
+      gsub(/[[:space:]]+$/, "", line)
+      print line; exit
+    }
+    # a new top-level key ends the nested search
+    infield && $0 ~ /^[^[:space:]#]/ { infield = 0 }
+  ' "$MODELS_YAML"
+}
+
+MODEL="$(resolve_model "$EA_TIER" || true)"
+[ -n "$MODEL" ] || die "no model id for tier '$EA_TIER' in $MODELS_YAML"
+# sanity: a model id, not an accidental sentence
+case "$MODEL" in *[!A-Za-z0-9._-]*) die "resolved model id looks wrong: '$MODEL'" ;; esac
+
+FALLBACK_MODEL=""
+if [ -n "${EA_FALLBACK_TIER:-}" ]; then
+  case "$EA_FALLBACK_TIER" in low|mid|high) : ;; *) die "invalid EA_FALLBACK_TIER" ;; esac
+  FALLBACK_MODEL="$(resolve_model "$EA_FALLBACK_TIER" || true)"
+fi
+
+# --- role tool profile (allow/deny) ----------------------------------------
+# Coarse, model-facing layer only. The HARD controls are the single-repo token,
+# native sandbox + hooks (settings.json), gh-write, and server rulesets
+# (DESIGN §4). Never rely on this list alone.
+
+# Denied for EVERY role (merge/auto-merge + destructive tracker verbs +
+# workflow writes + force/out-of-namespace push). DESIGN §3.4, §4.6, §4.10.
+DENY_COMMON=(
+  "Bash(gh pr merge:*)"
+  "Bash(gh issue delete:*)"
+  "Bash(gh issue close:*)"
+  "Bash(gh issue lock:*)"
+  "Bash(gh api -X DELETE:*)"
+  "Bash(gh api --method DELETE:*)"
+  "Bash(git push --force:*)"
+  "Bash(git push -f:*)"
+  "mcp__github__merge_pull_request"
+  "mcp__github__enable_pr_auto_merge"
+  "mcp__github__disable_pr_auto_merge"
+  "mcp__github__delete_file"
+)
+
+READ_TOOLS=(
+  "Read" "Grep" "Glob"
+  "Bash(gh pr view:*)" "Bash(gh pr list:*)"
+  "Bash(gh issue view:*)" "Bash(gh issue list:*)"
+  "Bash(gh api:*)"                       # token scope, not this list, bounds writes
+  "Bash(gh search:*)"
+  "Bash(git log:*)" "Bash(git diff:*)" "Bash(git status:*)" "Bash(git show:*)"
+)
+
+case "$EA_ROLE" in
+  reader)
+    ALLOW_TOOLS=( "${READ_TOOLS[@]}" )
+    ;;
+  actor)
+    ALLOW_TOOLS=(
+      "${READ_TOOLS[@]}"
+      "Edit" "Write"
+      "Bash(git add:*)" "Bash(git commit:*)" "Bash(git checkout:*)"
+      "Bash(git switch:*)" "Bash(git restore:*)"
+    )
+    ;;
+  reviewer)
+    # reader + local test execution (the repo's own runner). No write tools.
+    ALLOW_TOOLS=(
+      "${READ_TOOLS[@]}"
+      "Bash(julia:*)" "Bash(Rscript:*)" "Bash(R CMD:*)"
+      "Bash(pytest:*)" "Bash(make test:*)" "Bash(make:*)"
+    )
+    ;;
+  *) die "invalid EA_ROLE: $EA_ROLE" ;;
+esac
+
+# --- resolve the system prompt (path or literal; our own authorship) -------
+SYSTEM_PROMPT=""
+if [ -n "${EA_SYSTEM_PROMPT:-}" ]; then
+  if [ -f "$EA_SYSTEM_PROMPT" ] && [ -r "$EA_SYSTEM_PROMPT" ]; then
+    SYSTEM_PROMPT="$(cat -- "$EA_SYSTEM_PROMPT")"
+  else
+    SYSTEM_PROMPT="$EA_SYSTEM_PROMPT"
+  fi
+fi
+
+# --- resolve the task record (untrusted data; fed on STDIN only) -----------
+: "${EA_TASK_FILE:?EA_TASK_FILE required for the claude-code adapter}"
+[ -r "$EA_TASK_FILE" ] || die "EA_TASK_FILE not readable: $EA_TASK_FILE"
+
+# --- assemble the claude argv (array; nothing string-interpolated) ---------
+# Comma-join a bash array for the CLI's list flags.
+join_csv() { local IFS=,; printf '%s' "$*"; }
+
+claude_args=(
+  -p
+  --output-format json
+  --model "$MODEL"
+  --permission-mode "$EA_PERMISSION_MODE"
+  --allowed-tools "$(join_csv "${ALLOW_TOOLS[@]}")"
+  --disallowed-tools "$(join_csv "${DENY_COMMON[@]}")"
+)
+[ -f "$SETTINGS_JSON" ]      && claude_args+=( --settings "$SETTINGS_JSON" )
+[ -n "$SYSTEM_PROMPT" ]      && claude_args+=( --append-system-prompt "$SYSTEM_PROMPT" )
+[ -n "${EA_EFFORT:-}" ]      && claude_args+=( --effort "$EA_EFFORT" )
+[ -n "${EA_MAX_TURNS:-}" ]   && claude_args+=( --max-turns "$EA_MAX_TURNS" )
+[ -n "$FALLBACK_MODEL" ]     && claude_args+=( --fallback-model "$FALLBACK_MODEL" )
+[ -n "${EA_MAX_BUDGET_USD:-}" ] && claude_args+=( --max-budget-usd "$EA_MAX_BUDGET_USD" )
+if [ -n "${EA_OUTPUT_SCHEMA:-}" ] && [ -r "${EA_OUTPUT_SCHEMA:-}" ]; then
+  claude_args+=( --json-schema "$EA_OUTPUT_SCHEMA" )
+fi
+
+# In `api` mode the key is already in the env (ea-spawn env-file). In
+# `subscription` mode the copied credential lives at $EA_CREDS_DIR — the CLI
+# reads its own store; we only point HOME-ish config if the caller set it.
+
+# --- run under an inner timeout (SIGINT-first, 60 s wind-down) --------------
+OUT="$(mktemp)"; ERR="$(mktemp)"
+cleanup() { rm -f -- "$OUT" "$ERR" 2>/dev/null || true; }
+trap cleanup EXIT
+
+TIMED_OUT=0
+rc=0
+run_claude() {
+  cd -- "$EA_WORKDIR"
+  if [ -n "${EA_TIMEOUT_S:-}" ] && command -v timeout >/dev/null 2>&1; then
+    timeout -k 60 -s INT "$EA_TIMEOUT_S" \
+      claude "${claude_args[@]}" <"$EA_TASK_FILE" >"$OUT" 2>"$ERR"
+  else
+    claude "${claude_args[@]}" <"$EA_TASK_FILE" >"$OUT" 2>"$ERR"
+  fi
+}
+set +e
+run_claude
+rc=$?
+set -e
+# `timeout` returns 124 on expiry, or 128+SIG (137 SIGKILL / 130 SIGINT) when it
+# had to escalate. Treat all of these as the timeout path.
+case "$rc" in 124|137|130|143) TIMED_OUT=1 ;; esac
+
+# --- compute authoritative changed_files from git (model cannot understate) -
+# Runs with hooks/fsmonitor disabled. Safe here: this is the in-jail clone of
+# OUR mirror, not attacker content — the host guard (finish-job) is the one that
+# must never touch a git tree (DESIGN §4.5); in-container git is contained.
+CHANGED="$(mktemp)"
+if git -C "$EA_WORKDIR" -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+       rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "$EA_WORKDIR" -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+      status --porcelain=v1 --untracked-files=all 2>/dev/null \
+    | sed -e 's/^...//' -e 's/^.*-> //' > "$CHANGED" || : >"$CHANGED"
+else
+  : >"$CHANGED"
+fi
+
+# --- translate backend output -> .ea-result.json ---------------------------
+# The assembler owns usage/status authority; the model's `result` may carry a
+# job payload (status/summary/artifacts/events) which we merge but validate.
+export EA_MODEL_RESOLVED="$MODEL"
+export EA_TIMED_OUT="$TIMED_OUT"
+export EA_CLAUDE_RC="$rc"
+python3 - "$OUT" "$CHANGED" "$RESULT_FILE" >/dev/null <<'PY'
+import json, sys, os
+
+out_path, changed_path, result_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+tier      = os.environ.get("EA_TIER", "")
+model     = os.environ.get("EA_MODEL_RESOLVED", "")
+auth_mode = os.environ.get("EA_AUTH_MODE", "subscription")
+timed_out = os.environ.get("EA_TIMED_OUT", "0") == "1"
+rc        = int(os.environ.get("EA_CLAUDE_RC", "0") or "0")
+
+def load_json(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+wrapper = load_json(out_path)
+
+# changed_files: authoritative, from git
+changed = []
+try:
+    with open(changed_path) as fh:
+        changed = [ln.strip() for ln in fh if ln.strip()]
+except Exception:
+    changed = []
+
+# usage from the backend wrapper (never from model prose)
+usage = {
+    "tier": tier, "model": model, "auth_mode": auth_mode,
+    "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+    "num_turns": 0, "duration_s": 0.0, "api_equiv_usd": 0.0,
+    "is_error": False, "session_id": "",
+}
+result_text = ""
+is_error = False
+if isinstance(wrapper, dict):
+    u = wrapper.get("usage") or {}
+    usage["input_tokens"]      = int(u.get("input_tokens", 0) or 0)
+    usage["output_tokens"]     = int(u.get("output_tokens", 0) or 0)
+    usage["cache_read_tokens"] = int(u.get("cache_read_input_tokens",
+                                     u.get("cache_read_tokens", 0)) or 0)
+    usage["num_turns"]         = int(wrapper.get("num_turns", 0) or 0)
+    dur_ms = wrapper.get("duration_ms")
+    if dur_ms is not None:
+        try: usage["duration_s"] = round(float(dur_ms) / 1000.0, 1)
+        except Exception: pass
+    cost = wrapper.get("total_cost_usd")
+    if cost is not None:
+        try: usage["api_equiv_usd"] = round(float(cost), 4)
+        except Exception: pass
+    is_error = bool(wrapper.get("is_error", False))
+    usage["is_error"]   = is_error
+    usage["session_id"] = str(wrapper.get("session_id", "") or "")
+    result_text = wrapper.get("result", "") or ""
+
+# optional model-declared job payload (structured result). Merge conservatively.
+payload = None
+if isinstance(result_text, str) and result_text.strip().startswith("{"):
+    try: payload = json.loads(result_text)
+    except Exception: payload = None
+elif isinstance(result_text, (dict, list)):
+    payload = result_text if isinstance(result_text, dict) else None
+
+def clamp_status(s):
+    return s if s in ("ok", "fail", "stuck") else None
+
+# derive status: timeout > backend error > model-declared > default ok
+if timed_out:
+    status = "stuck"
+elif is_error or (wrapper is None):
+    status = "fail"
+else:
+    status = None
+    if isinstance(payload, dict):
+        status = clamp_status(payload.get("status"))
+    if status is None:
+        status = "ok"
+
+# summary
+summary = ""
+if isinstance(payload, dict) and isinstance(payload.get("summary"), str):
+    summary = payload["summary"]
+elif isinstance(result_text, str):
+    summary = result_text.strip().splitlines()[0] if result_text.strip() else ""
+if timed_out and not summary:
+    summary = "Timed out at the wall-clock ceiling before completing."
+if wrapper is None and not summary:
+    summary = "Backend produced no parseable result."
+summary = summary[:280]
+
+# artifacts / events: pass through the model payload if well-shaped, else empty
+def as_list(x):
+    return x if isinstance(x, list) else []
+artifacts = as_list(payload.get("artifacts")) if isinstance(payload, dict) else []
+events    = as_list(payload.get("events"))    if isinstance(payload, dict) else []
+
+result = {
+    "schema_version": 1,
+    "status": status,
+    "summary": summary,
+    "artifacts": artifacts,
+    "changed_files": changed,
+    "events": events,
+    "usage": usage,
+}
+
+tmp = result_path + ".tmp"
+with open(tmp, "w") as fh:
+    json.dump(result, fh, indent=2, sort_keys=False)
+    fh.write("\n")
+os.replace(tmp, result_path)
+
+# Structured decision record (integration-review blocker 3). When the job asked
+# for schema-validated output (EA_OUTPUT_SCHEMA set), persist the model's
+# validated payload VERBATIM to .ea-output.json alongside .ea-result.json.
+# jobs/10-triage/triage.py and jobs/30-mentions/mentions.py read their decisions
+# from this file; .ea-result.json carries only status/summary/usage. Without
+# this, real (non-mock) reader runs produce no decisions and the jobs silently
+# no-op — the mock fixtures hid the gap.
+if os.environ.get("EA_OUTPUT_SCHEMA") and payload is not None:
+    out_file = os.path.join(os.path.dirname(result_path), ".ea-output.json")
+    otmp = out_file + ".tmp"
+    with open(otmp, "w") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=False)
+        fh.write("\n")
+    os.replace(otmp, out_file)
+
+# communicate the chosen status back to the shell for exit mapping
+print(status)
+PY
+
+# Read the status back from the file we just wrote (single source of truth for
+# the exit-code mapping below).
+STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$RESULT_FILE" 2>/dev/null || echo fail)"
+rm -f -- "$CHANGED" 2>/dev/null || true
+
+# surface backend stderr for the host transcript, but never to the result file
+if [ -s "$ERR" ]; then
+  sed 's/^/adapter/claude-code[stderr]: /' "$ERR" >&2 || true
+fi
+
+# --- map to the harness exit code (INTERFACE.md §3) ------------------------
+if [ "$TIMED_OUT" -eq 1 ]; then
+  exit 30
+fi
+case "$STATUS" in
+  ok)          exit 0 ;;
+  fail|stuck)  exit 10 ;;
+  *)           exit 20 ;;   # unexpected: treat as harness-error
+esac

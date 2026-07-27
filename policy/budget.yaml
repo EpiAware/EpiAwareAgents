@@ -1,0 +1,91 @@
+# policy/budget.yaml — per-job compute budgets and the circuit-breaker
+# thresholds (DESIGN §7.2, §7.4).
+#
+# TWO KINDS of numbers live here:
+#   1. Per-job budgets (max_turns / timeout / caps) — transcribed from
+#      DESIGN §7.2; safe to ship as-is, they bound a single container.
+#   2. Breaker thresholds — DELIBERATELY LEFT AS `null` (TBD). They are
+#      SET FROM TWO WEEKS OF SHADOW-MODE MEASUREMENT, never a priori
+#      (DESIGN §7.3, PAIN-POINTS P6). A guessed threshold parks the fleet on
+#      its own amber line and the marquee feature never ships. Until they are
+#      filled, v1 runs on the simple hard nightly session cap below.
+#
+# The live breaker state (the counters that trip amber/red) is
+# state/budget.json at runtime — NOT this file. This file is the config the
+# breaker reads its limits from.
+#
+# Tiers are named low|mid|high only (ids live solely in models.yaml).
+
+# ---------------------------------------------------------------------------
+# Per-job budgets (DESIGN §7.2). max_turns -> EA_MAX_TURNS; timeout_min ->
+# EA_TIMEOUT_S (x60). `tier`/`effort` are documentation of DESIGN §7.1; the
+# authoritative per-job values are set by each jobs/*/run.sh via the env.
+# ---------------------------------------------------------------------------
+jobs:
+  triage:      {tier: low,  effort: low,    max_turns: 15, timeout_min: 10, cap: "12 repos/night"}
+  design:      {tier: high, effort: high,   max_turns: 25, timeout_min: 20, cap: "5/night, backlog-coupled"}
+  design_easy: {tier: mid,  effort: high,   max_turns: 25, timeout_min: 20, cap: "counts against design"}
+  implement:   {tier: mid,  effort: high,   max_turns: 80, timeout_min: 60, cap: "review-debt gated (<=3 open)"}
+  review:      {tier: mid,  effort: high,   max_turns: 15, timeout_min: 15, cap: "<=2 loops/PR"}
+  unstick:     {tier: mid,  effort: medium, max_turns: 30, timeout_min: 25, cap: "5/night"}
+  deps:        {tier: mid,  effort: medium, max_turns: 30, timeout_min: 25, cap: "1/repo/week"}
+  mention:     {tier: mid,  effort: medium, max_turns: 40, timeout_min: 30, cap: "5 substantive/day"}
+  mention_light: {tier: low, effort: low,   max_turns: 10, timeout_min: 10, cap: "label/comment-only"}
+  report:      {tier: low,  effort: low,    max_turns: 5,  timeout_min: 5,  cap: "1/day"}
+  retro:       {tier: high, effort: xhigh,  max_turns: 30, timeout_min: 30, cap: "1 session/week, <=2 issues (v2)"}
+  escalate:    {tier: high, effort: xhigh,  max_turns: 40, timeout_min: 45, cap: "<=3 items/night (v2)"}
+
+# ---------------------------------------------------------------------------
+# v1 interim spend guard (DESIGN §9 v1: "the full breaker is v2; v1 uses a hard
+# nightly session cap + a weekly spend line in the email"). These ARE shippable
+# now — they bound the visible-automation signature while shadow data accrues.
+# ---------------------------------------------------------------------------
+v1_interim:
+  max_sessions_per_night: 40        # hard stop; a clean "did less" beats overspend
+  max_high_tier_sessions_per_night: 3   # Opus is the expensive, visible signal (D5)
+  weekly_spend_line_in_email: true  # report the running API-equivalent, no auto-cut yet
+
+# ---------------------------------------------------------------------------
+# Circuit breaker (DESIGN §7.4). Thresholds are SET FROM SHADOW-MODE DATA.
+# `null` means "not yet calibrated — do not enforce this signal". Attacker-
+# inducible signals (stuck volume, mention volume) are rate-limited per source
+# and kept SEPARATE from real-spend signals, so a public-issue flood cannot trip
+# the breaker or exhaust the operator's window (DESIGN §7.4, PAIN-POINTS P24).
+breaker:
+  calibrated: false                 # flip to true only after >=2 weeks shadow-mode
+  signals:
+    rolling_7d_api_equiv_usd:
+      amber: null                   # set from shadow-mode
+      red:   null                   # set from shadow-mode
+      source: real-spend
+    limit_or_429_errors_7d:
+      amber: 2
+      red:   5
+      source: real-spend
+    opus_sessions_7d:               # D5 sanctions ~1-2/night + weekly retro
+      amber: 18
+      red:   25
+      source: real-spend
+    fallback_spend_month_gbp:
+      amber: 25
+      red:   35
+      source: real-spend
+  actions:
+    amber: "pause implementation; cut design to 2/night"
+    red:   "pause all subscription jobs except operator mentions (via fallback) + the near-free report; open an issue + site banner"
+  # Amber persisting >=3 consecutive days is a PUSH notification, not just a site
+  # state (DESIGN §7.4, PAIN-POINTS P22). Recovery is automatic; the breaker only
+  # ever reduces spend.
+  amber_persist_days_to_push: 3
+
+# ---------------------------------------------------------------------------
+# Metered fallback (DESIGN §7.4). A dedicated Console workspace, server-side
+# capped, co-owned from day one (the only shareable auth path — PAIN-POINTS P20).
+# The cap is enforced Anthropic-side; this is the fleet's view of it. The
+# fallback is EXERCISED MONTHLY (one job/week AUTH_MODE=api) so it is real, not
+# theoretical (DESIGN §7.3).
+fallback:
+  auth_mode: api
+  monthly_cap_gbp: 40
+  exercise: "one job/week deliberately AUTH_MODE=api"
+  posture_switch_trigger: "two red weeks in a month -> metered-first at reduced scope"

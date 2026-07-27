@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# agentctl — the single scheduler entrypoint; the systemd timers call ONLY this.
+#
+# Responsibilities (DESIGN §2.1, §5.1, §5.11):
+#   * dispatch to one job by name (sync, triage, mentions, report, ...)
+#   * acquire a per-job lock via ea-lock so a missed/overlapping run means
+#     "less done tonight", never corruption
+#   * record job_started / job_finished / job_failed via log-event (the only
+#     sanctioned reporter)
+#   * enforce a per-job wall-clock timeout, SIGINT-first with a 60s wind-down
+#   * support --dry-run (validate + print the plan, mutate nothing)
+#
+# It does NOT do work itself: it locates jobs/<NN>-<name>/run.sh (or a host
+# helper under scripts/) and runs that under the lock + timeout. Selectors,
+# per-repo locks and container spawns live inside the job scripts (which call
+# ea-spawn / ea-lock / log-event on PATH).
+#
+# Usage:
+#   agentctl [--dry-run] [--timeout SECONDS] <job> [extra-args...]
+#   agentctl --list
+#
+# Environment (see deploy/host.env.example; only ${EA_ROOT}-relative paths):
+#   EA_ROOT        ephemeral state root (epiagent-owned, mode 700)   [required]
+#   EA_CODE_ROOT   root-owned code tree parent of EpiAwareAgents     [optional]
+#   EA_JOB_TIMEOUT_S  override the per-job wall-clock timeout         [optional]
+
+set -euo pipefail
+
+RAW_ARGS=("$@")
+
+die() { printf 'agentctl: %s\n' "$*" >&2; exit 2; }
+
+# --- locate ourselves and the repo -----------------------------------------
+EA_BIN="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+REPO_ROOT="$(dirname -- "$EA_BIN")"
+export PATH="$EA_BIN:$PATH"
+
+# --- environment ------------------------------------------------------------
+: "${EA_ROOT:?EA_ROOT must be set (ephemeral state root; see deploy/host.env.example)}"
+EA_STATE="${EA_STATE:-$EA_ROOT/state}"
+EA_LOCKS="${EA_LOCKS:-$EA_STATE/locks}"
+export EA_ROOT EA_STATE EA_LOCKS EA_BIN REPO_ROOT
+
+# --- default per-job wall-clock timeouts (seconds) --------------------------
+# Superset of the per-unit budgets in DESIGN §7.2; the whole job may process
+# several units. Override with --timeout or EA_JOB_TIMEOUT_S.
+default_timeout_for() {
+  case "$1" in
+    sync)      echo 1200 ;;
+    triage)    echo 3600 ;;
+    mentions)  echo 3600 ;;
+    design)    echo 5400 ;;
+    unstick)   echo 3600 ;;
+    deps)      echo 3600 ;;
+    implement) echo 7200 ;;
+    retro)     echo 2400 ;;
+    escalate)  echo 3600 ;;
+    report)    echo 1200 ;;
+    budget)    echo 600  ;;
+    doctor)    echo 900  ;;
+    *)         echo 3600 ;;
+  esac
+}
+
+# --- resolve a job name to an executable target -----------------------------
+# Filesystem-driven so new job dirs added by other builders resolve without
+# editing this file. Job name is validated: lowercase, no shell metachars.
+resolve_target() {
+  local job="$1" match
+  # jobs/<NN>-<job>/run.sh  (pipeline jobs)
+  for d in "$REPO_ROOT"/jobs/[0-9][0-9]-"$job"/run.sh; do
+    [ -e "$d" ] && { printf '%s\n' "$d"; return 0; }
+  done
+  # scripts/<job>.sh        (host helpers: doctor, budget, ...)
+  if [ -x "$REPO_ROOT/scripts/$job.sh" ]; then
+    printf '%s\n' "$REPO_ROOT/scripts/$job.sh"; return 0
+  fi
+  return 1
+}
+
+list_jobs() {
+  printf 'Pipeline jobs (jobs/NN-<name>/run.sh):\n'
+  for d in "$REPO_ROOT"/jobs/[0-9][0-9]-*/run.sh; do
+    [ -e "$d" ] || continue
+    local base; base="$(basename -- "$(dirname -- "$d")")"
+    printf '  %s\n' "${base#[0-9][0-9]-}"
+  done
+  printf 'Host helpers (scripts/<name>.sh):\n'
+  for f in "$REPO_ROOT"/scripts/*.sh; do
+    [ -e "$f" ] || continue
+    printf '  %s\n' "$(basename -- "${f%.sh}")"
+  done
+}
+
+# --- parse args -------------------------------------------------------------
+DRY=0
+TIMEOUT=""
+JOB=""
+EXTRA=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run)  DRY=1; shift ;;
+    --timeout)  TIMEOUT="${2:-}"; shift 2 || die "--timeout needs a value" ;;
+    --list)     list_jobs; exit 0 ;;
+    -h|--help)  sed -n '2,30p' "$0"; exit 0 ;;
+    --)         shift; break ;;
+    -*)         die "unknown flag: $1" ;;
+    *)          JOB="$1"; shift; EXTRA=("$@"); break ;;
+  esac
+done
+
+[ -n "$JOB" ] || die "no job named (try: agentctl --list)"
+case "$JOB" in
+  [a-z][a-z0-9-]*) : ;;
+  *) die "invalid job name: $JOB" ;;
+esac
+
+TARGET="$(resolve_target "$JOB")" || die "unknown job: $JOB (agentctl --list)"
+[ -r "$TARGET" ] || die "job target not readable: $TARGET"
+
+TIMEOUT="${TIMEOUT:-${EA_JOB_TIMEOUT_S:-$(default_timeout_for "$JOB")}}"
+case "$TIMEOUT" in *[!0-9]*|'') die "invalid timeout: $TIMEOUT" ;; esac
+
+RUN_ID="${JOB}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+export EA_JOB="$JOB" EA_JOB_RUN_ID="$RUN_ID"
+
+# --- dry-run: print the plan, mutate nothing --------------------------------
+if [ "$DRY" -eq 1 ]; then
+  cat <<EOF
+[dry-run] job        : $JOB
+[dry-run] target     : $TARGET
+[dry-run] extra args : ${EXTRA[*]:-(none)}
+[dry-run] lock       : job:$JOB   (ea-lock --job $JOB --nonblock)
+[dry-run] timeout    : ${TIMEOUT}s (SIGINT, then SIGKILL after 60s)
+[dry-run] run_id     : $RUN_ID
+[dry-run] would emit : job_started, then job_finished|job_failed
+EOF
+  exit 0
+fi
+
+# --- acquire the per-job lock, then re-enter the locked phase ---------------
+# ea-lock execs the given command with the flock held for its whole lifetime.
+if [ -z "${EA_LOCK_HELD:-}" ]; then
+  set +e
+  ea-lock --job "$JOB" --nonblock -- \
+    env EA_LOCK_HELD=1 "$0" "${RAW_ARGS[@]}"
+  rc=$?
+  set -e
+  if [ "$rc" -eq 75 ]; then
+    printf 'agentctl: skip %s — already running (lock held)\n' "$JOB" >&2
+    exit 0
+  fi
+  exit "$rc"
+fi
+
+# ===== locked phase =========================================================
+log-event job_started "job=$JOB" "run_id=$RUN_ID" "target=$(basename -- "$TARGET")" \
+  || printf 'agentctl: warning: log-event job_started failed\n' >&2
+
+set +e
+timeout --signal=INT --kill-after=60 "${TIMEOUT}s" \
+  "$TARGET" "${EXTRA[@]}"
+rc=$?
+set -e
+
+if [ "$rc" -eq 0 ]; then
+  log-event job_finished "job=$JOB" "run_id=$RUN_ID" || true
+elif [ "$rc" -eq 124 ]; then
+  log-event job_failed "job=$JOB" "run_id=$RUN_ID" "reason=timeout" || true
+  printf 'agentctl: %s timed out after %ss\n' "$JOB" "$TIMEOUT" >&2
+else
+  log-event job_failed "job=$JOB" "run_id=$RUN_ID" "reason=exit:$rc" || true
+  printf 'agentctl: %s failed (exit %s)\n' "$JOB" "$rc" >&2
+fi
+
+exit "$rc"

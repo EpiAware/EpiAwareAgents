@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# harness/run — thin dispatcher that selects a model-invocation adapter on
+# $EA_HARNESS and execs it, passing the whole env-in / .ea-result.json /
+# exit-code contract straight through (DESIGN §8, harness/INTERFACE.md).
+#
+# This is the ONLY entry point job scripts call. It names no model, no CLI
+# flag, no backend quirk: it validates the adapter selector against an
+# allowlist (never a path), then hands off. Keeping this one file is what lets
+# the CLI be pinned-and-upgraded in the image and lets the `mock` adapter run
+# the whole pipeline in CI with zero model calls (DESIGN §8, PAIN-POINTS R-a).
+
+set -euo pipefail
+
+die() { printf 'harness/run: %s\n' "$*" >&2; exit 20; }   # 20 = harness-error
+
+# --- locate ourselves and the adapters dir ---------------------------------
+SELF="$(readlink -f -- "$0")"
+HARNESS_DIR="$(cd -- "$(dirname -- "$SELF")" && pwd)"
+ADAPTERS_DIR="$HARNESS_DIR/adapters"
+
+# --- select the adapter (allowlist, never a path) --------------------------
+EA_HARNESS="${EA_HARNESS:-claude-code}"
+case "$EA_HARNESS" in
+  claude-code|mock) : ;;
+  *) die "unknown \$EA_HARNESS: '$EA_HARNESS' (allowed: claude-code, mock)" ;;
+esac
+
+ADAPTER="$ADAPTERS_DIR/$EA_HARNESS"
+[ -f "$ADAPTER" ] || die "adapter not found: $ADAPTER"
+[ -x "$ADAPTER" ] || die "adapter not executable: $ADAPTER"
+
+# --- minimal contract validation shared by every adapter -------------------
+# (Adapters re-validate what they specifically need; this catches the common
+#  mistakes early with a clean harness-error rather than a backend crash.)
+: "${EA_TIER:?EA_TIER must be set (low|mid|high) — see harness/INTERFACE.md}"
+: "${EA_ROLE:?EA_ROLE must be set (reader|actor|reviewer) — see harness/INTERFACE.md}"
+case "$EA_TIER" in low|mid|high) : ;; *) die "invalid EA_TIER: '$EA_TIER'" ;; esac
+case "$EA_ROLE" in reader|actor|reviewer) : ;; *) die "invalid EA_ROLE: '$EA_ROLE'" ;; esac
+if [ -n "${EA_EFFORT:-}" ]; then
+  case "$EA_EFFORT" in low|medium|high|xhigh) : ;; *) die "invalid EA_EFFORT: '$EA_EFFORT'" ;; esac
+fi
+
+# --- hand off; the adapter owns the exit code (0/10/20/30) ------------------
+exec "$ADAPTER" "$@"

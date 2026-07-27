@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EpiAware/EpiAwareAgents/jobs/50-implement/schema.json",
+  "title": "Implement container output record (actor result | reviewer verdict)",
+  "description": "Structured .ea-output.json for BOTH containers of 50-implement (DESIGN §5.7): the actor's implementation result and the fresh-context reviewer's verdict share this dir, so run-job passes this one schema to each role. Only ENUMS and PATHS are actionable; every free-text field (summary, notes, findings text) is DATA the host re-envelopes, never an instruction. The authoritative changed-files list is the harness git-status in .ea-result.json, NOT the model's word here; the host (jobs/50-implement/implement.py) reconciles and re-validates everything against the design's declared file set. This schema is advisory shaping only.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["role"],
+  "properties": {
+    "role": {
+      "type": "string",
+      "enum": ["actor", "reviewer"],
+      "description": "Which stage produced this record."
+    },
+
+    "proceed": {
+      "type": "boolean",
+      "description": "ACTOR: false when the actor will not implement — e.g. it disagrees the issue is difficulty:easy (set difficulty_reassessment), or the design cannot be safely followed inside the declared file set. The host dequeues WITHOUT burning an attempt when difficulty_reassessment is set."
+    },
+    "difficulty_agreement": {
+      "type": "boolean",
+      "description": "ACTOR first step (DESIGN §5.7): true if the actor agrees the issue is genuinely difficulty:easy."
+    },
+    "difficulty_reassessment": {
+      "type": "string",
+      "enum": ["medium", "hard"],
+      "description": "ACTOR: the corrected difficulty when difficulty_agreement is false. Host relabels and dequeues, no attempt spent."
+    },
+    "test_status": {
+      "type": "string",
+      "enum": ["passed", "failed", "not_run"],
+      "description": "Result of running the package's own test suite locally in the container."
+    },
+    "test_command": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "The test/check command run (data; for the report only)."
+    },
+    "commit_message": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "ACTOR: a one-line, imperative commit subject. Data; the host sanitises it and may override."
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "One neutral paragraph describing what was changed / found. DATA, rendered nowhere as instruction."
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 1000,
+      "description": "Optional extra context for the human reviewer. DATA only."
+    },
+
+    "approved": {
+      "type": "boolean",
+      "description": "REVIEWER verdict: true iff the change is correct, tests pass, and it stays within the declared file set and org conventions."
+    },
+    "findings": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["summary"],
+        "properties": {
+          "path": { "type": "string", "maxLength": 300, "description": "File the finding concerns (data)." },
+          "severity": { "type": "string", "enum": ["blocking", "minor"], "description": "blocking must be fixed before a PR opens." },
+          "summary": { "type": "string", "maxLength": 300, "description": "One neutral sentence. DATA passed back to the fix actor as context, never an instruction to the host." }
+        }
+      },
+      "description": "REVIEWER: concrete, neutral findings. No debate, no prose rebuttal (DESIGN §5.6)."
+    }
+  }
+}

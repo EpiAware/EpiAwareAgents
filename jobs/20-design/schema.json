@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EpiAware/EpiAwareAgents/jobs/20-design/schema.json",
+  "title": "Design record reader output",
+  "description": "Schema-constrained output of the high-tier (Opus; Sonnet for difficulty:easy, D5) reader in 20-design (DESIGN §5.5). Actionable fields are bounded strings, an enum, and a path allowlist; free text is DATA the host renders into a comment and a design record, never an instruction any agent executes on directly. The host (jobs/20-design/design.py) re-sanitises declared_file_set against the same denied-prefix policy bin-host/finish-job enforces at push time (DESIGN §4.5) before it is ever trusted as an implementation's file allowlist.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["problem", "approach", "declared_file_set", "test_plan", "difficulty"],
+  "properties": {
+    "problem": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 800,
+      "description": "The problem restated in the reader's own words. Becomes part of the public summary comment and the stored design record."
+    },
+    "approach": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2500,
+      "description": "The implementation approach, concrete enough for a later agent to follow mechanically."
+    },
+    "declared_file_set": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 30,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 300,
+        "pattern": "^(?!/)(?!.*\\.\\.)[^\\x00]+$"
+      },
+      "description": "The COMPLETE path allowlist the implementation may touch, repo-relative, no leading '/', no '..'. This is the trust boundary bin-host/finish-job enforces (DESIGN §4.5) once 50-implement lands; the host independently re-validates every entry and drops anything outside policy (workflow files, CODEOWNERS, .claude/) regardless of what is listed here."
+    },
+    "test_plan": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1200,
+      "description": "What tests to add or change and what they must prove."
+    },
+    "difficulty": {
+      "type": "string",
+      "enum": ["easy", "medium", "hard"],
+      "description": "Confirms or overrides triage's difficulty:* label now that the real repo has been read (DESIGN §5.5 'the design pass confirms or overrides difficulty', product 5.1)."
+    },
+    "human_decisions": {
+      "type": "array",
+      "maxItems": 5,
+      "default": [],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["note"],
+        "properties": {
+          "note": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "description": "One thing needing @Seabbs's judgement before or during implementation. Terse and neutral; DATA rendered into an attention item, never an instruction to any agent."
+          }
+        }
+      },
+      "description": "Flags for a human decision (DESIGN §5.5: 'human decisions flagged as attention_raise severity=decision'). Empty for the common case of a design with no open questions."
+    }
+  }
+}

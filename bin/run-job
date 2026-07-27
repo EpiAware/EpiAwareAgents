@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# bin/run-job — the in-container entrypoint. Mounts at /harness/bin/run-job,
+# which is bin/ea-spawn's default EA_ENTRYPOINT (DESIGN §4.3). ea-spawn execs
+# `/harness/bin/run-job <JOB_KIND>` inside the fresh single-repo container.
+#
+# Its ONLY job is to select, from JOB_KIND + EA_ROLE, which of the job's prompt
+# files and output schema this containerized step runs under, export them, then
+# hand off to the harness seam (harness/run, harness/INTERFACE.md). It names no
+# model, reads no GitHub, and touches no credential — the adapter and the host
+# own all of that. Every builder assumed "someone else wrote this file"; this is
+# that file (integration-review blocker 1).
+set -euo pipefail
+
+die() { printf 'run-job: %s\n' "$*" >&2; exit 20; }   # 20 = harness-error
+
+# Job kind from argv[1] (ea-spawn passes it) or the env-file's JOB_KIND.
+KIND="${1:-${JOB_KIND:-}}"
+[ -n "$KIND" ] || die "no job kind (argv[1] or \$JOB_KIND)"
+case "$KIND" in
+  *[!a-z0-9-]*) die "invalid job kind: '$KIND' (must be [a-z0-9-])" ;;
+esac
+
+ROLE="${EA_ROLE:?EA_ROLE must be set (reader|actor|reviewer)}"
+case "$ROLE" in reader|actor|reviewer) : ;; *) die "invalid EA_ROLE: '$ROLE'" ;; esac
+
+# The whole repo is mounted read-only at /harness (DESIGN §4.3). Job dirs are
+# numbered NN-<kind>; resolve this kind's dir by glob so run-job needs no
+# hard-coded NN→kind table.
+HARNESS_ROOT="${EA_HARNESS_ROOT:-/harness}"
+JOBDIR=""
+for d in "$HARNESS_ROOT"/jobs/[0-9][0-9]-"$KIND"; do
+  [ -d "$d" ] && { JOBDIR="$d"; break; }
+done
+[ -n "$JOBDIR" ] || die "no job dir for kind '$KIND' under $HARNESS_ROOT/jobs"
+
+# Prompt for this role: a role-specific file wins, else the generic prompt.md.
+prompt=""
+case "$ROLE" in
+  reader)   candidates="reader-prompt.md prompt.md" ;;
+  actor)    candidates="actor-prompt.md prompt.md" ;;
+  reviewer) candidates="review-prompt.md prompt.md" ;;
+esac
+for c in $candidates; do
+  if [ -r "$JOBDIR/$c" ]; then prompt="$JOBDIR/$c"; break; fi
+done
+[ -n "$prompt" ] || die "no prompt file for role '$ROLE' in $JOBDIR"
+export EA_SYSTEM_PROMPT="$prompt"
+
+# Structured-output schema, if the job defines one → adapter passes --json-schema
+# and (blocker 3) persists the validated record to .ea-output.json.
+if [ -r "$JOBDIR/schema.json" ]; then
+  export EA_OUTPUT_SCHEMA="$JOBDIR/schema.json"
+fi
+
+# Hand off. harness/run validates EA_HARNESS/EA_TIER/EA_ROLE and execs the
+# adapter, which owns the exit code (0 ok / 10 task-fail / 20 harness / 30 timeout).
+exec "$HARNESS_ROOT/harness/run"

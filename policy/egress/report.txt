@@ -1,0 +1,31 @@
+# deploy/egress/report.txt — v3 egress allowlist for the `report` job-kind
+# (70-report, one small low-tier narrative call + the report-repo push).
+# DESIGN §4.4, §9 v3; containers/proxy-addon.py.
+#
+# Format: one rule per line, "<host> <path-prefix>". A path-prefix of "/"
+# allows every path on that host. Blank lines and "#" comments are ignored.
+# Safe placeholders only (CLAUDE.md hard rule 6 / DESIGN §4.2).
+#
+# As of DESIGN §9 v1/v2, the report narrative call runs on-host via
+# harness/run directly (see jobs/70-report/run.sh TODO(v2): "containerize
+# this call once ea-spawn's credential copy-in is factored out for repo-less
+# model calls") — it is NOT yet spawned through ea-spawn/EA_NETWORK, so this
+# file is not exercised by a live container today. It is provided now so the
+# egress posture is ready the day that TODO lands, and so doctor.sh / the
+# addon have a complete, uniform per-job-kind set (DESIGN §4.4). No registry
+# hosts: report only aggregates events and narrates, never builds/tests code.
+#
+# NOTE regardless of this file: containers/proxy-addon.py hard-blocks the
+# user-content host list (*.github.io, raw.githubusercontent.com,
+# gist.githubusercontent.com, objects.githubusercontent.com) UNCONDITIONALLY,
+# for every job-kind.
+
+# Claude Code API calls (the narrative call).
+api.anthropic.com /
+
+# GitHub REST/GraphQL API: push the daily JSON + Markdown to the private
+# EpiAware/EpiAwareAgentReports repo.
+api.github.com /
+
+# Archive downloads (fixed core host, DESIGN §4.4).
+codeload.github.com /

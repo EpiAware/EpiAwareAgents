@@ -1,0 +1,40 @@
+{# patterns.html.j2 — cross-package findings (DESIGN §5.9, §6.5 /patterns/).
+   The weekly Opus retrospective that clusters these into issues + PRs is a v2
+   job; v1 renders the raw observation ledger so the signal is visible early.
+   `note` is free text — autoescaped, treated as data. #}
+{% extends "base.html.j2" %}
+{% block content %}
+
+<h1>Patterns &amp; cross-package findings</h1>
+<p class="note">
+  Observations agents logged while doing other work (DESIGN §5.9). The weekly
+  retrospective (v2) clusters those with support from ≥2 repos into issues on
+  shared tooling repos and human-reviewed PRs against the fleet's own conventions.
+</p>
+
+{% if observations %}
+{% for category, items in by_category.items() %}
+<section class="pattern-group">
+  <h2>{{ category }} ({{ items|length }})</h2>
+  <ul class="obs-list">
+    {% for o in items %}
+    <li class="obs">
+      <p class="obs-note">{{ o.note }}</p>
+      <p class="obs-meta">
+        {{ o.repos|join(', ') }}
+        {% if o.get('ts') %} · {{ o.ts }}{% endif %}
+        {% if o.get('evidence_urls') %}
+          · evidence:
+          {% for u in o.evidence_urls %}<a href="{{ u }}">link{{ loop.index }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+        {% endif %}
+      </p>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endfor %}
+{% else %}
+<p class="nothing">No cross-package observations logged yet.</p>
+{% endif %}
+
+{% endblock %}

@@ -1,0 +1,34 @@
+# deploy/egress/deps.txt — v3 egress allowlist for the `deps` job-kind
+# (45-deps, weekly dep-bump / CompatHelper wrangling). DESIGN §4.4, §9 v3;
+# containers/proxy-addon.py.
+#
+# Format: one rule per line, "<host> <path-prefix>". A path-prefix of "/"
+# allows every path on that host. Blank lines and "#" comments are ignored.
+# Safe placeholders only (CLAUDE.md hard rule 6 / DESIGN §4.2).
+#
+# deps is the job-kind MOST likely to need registry hosts: bumping
+# Manifest.toml / DESCRIPTION versions means resolving against the live
+# package registries, and (per-repo `deps:` posture in policy/repos.yaml)
+# some repos have deps run tests against the bumped versions.
+#
+# NOTE regardless of this file: containers/proxy-addon.py hard-blocks the
+# user-content host list (*.github.io, raw.githubusercontent.com,
+# gist.githubusercontent.com, objects.githubusercontent.com) UNCONDITIONALLY,
+# for every job-kind.
+
+# Claude Code API calls (the model call itself).
+api.anthropic.com /
+
+# GitHub REST/GraphQL API.
+api.github.com /
+
+# Archive downloads (fixed core host, DESIGN §4.4).
+codeload.github.com /
+
+# --- per-job-kind registry hosts (DESIGN §4.4) ------------------------------
+# Julia General registry + package server (Pkg.update / resolve).
+pkg.julialang.org /
+
+# CRAN mirrors (see implement.txt for why both are listed).
+cran.r-project.org /
+cloud.r-project.org /

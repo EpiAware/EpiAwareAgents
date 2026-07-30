@@ -48,6 +48,12 @@
 # repo, single-repo, 1h, and never touch argv.
 set -euo pipefail
 
+# Environment-preparation budget, separate from the model wall clock:
+# harness/bin/run-job instantiates + precompiles the package BEFORE the model
+# starts, so a cold Julia build can no longer eat the actor's working time and
+# then present as the model running out of road (policy/caps.yaml per_job).
+SETUP_TIMEOUT="${EA_SETUP_TIMEOUT:-1800}"
+
 HERE="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
 # shellcheck source=/dev/null
 . "$HERE/../_lib.sh"
@@ -198,7 +204,8 @@ while IFS=$'\t' read -r repo _tier _poll; do
     aws="$(EA_GH_TOKEN="$tok" ea-spawn --job-id "$job_id-a" --job-kind implement \
             --repo "$repo" --ref "$base" --tier mid --role actor --effort medium \
             --task-file "$actortask" --max-turns "$actor_max_turns" \
-            --unit-timeout "$actor_timeout")"
+            --unit-timeout "$actor_timeout" \
+              --setup-timeout "$SETUP_TIMEOUT")"
     arc=$?
     set -e
     if [ "$arc" -ne 0 ] || [ -z "${aws:-}" ]; then
@@ -249,7 +256,8 @@ while IFS=$'\t' read -r repo _tier _poll; do
       rws="$(EA_GH_TOKEN="$rtok" ea-spawn --job-id "$job_id-r$loop" --job-kind implement \
               --repo "$repo" --ref "$base" --tier mid --role reviewer --effort medium \
               --task-file "$reviewtask" --max-turns "$REVIEW_MAX_TURNS" \
-              --unit-timeout "$REVIEW_TIMEOUT")"
+              --unit-timeout "$REVIEW_TIMEOUT" \
+              --setup-timeout "$SETUP_TIMEOUT")"
       rrc=$?
       set -e
       if [ "$rrc" -ne 0 ] || [ -z "${rws:-}" ]; then
@@ -273,7 +281,8 @@ while IFS=$'\t' read -r repo _tier _poll; do
       fws="$(EA_GH_TOKEN="$tok" ea-spawn --job-id "$job_id-f$loop" --job-kind implement \
               --repo "$repo" --ref "$base" --tier mid --role actor --effort medium \
               --task-file "$fixtask" --max-turns "$actor_max_turns" \
-              --unit-timeout "$actor_timeout")"
+              --unit-timeout "$actor_timeout" \
+              --setup-timeout "$SETUP_TIMEOUT")"
       frc=$?
       set -e
       rm -f -- "$fixtask"

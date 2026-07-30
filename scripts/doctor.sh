@@ -4,6 +4,9 @@
 # any time. It reports; it does not fix. Checks:
 #   disk           free space vs EA_MIN_FREE_GB
 #   docker         daemon reachable + the pinned runner image present
+#   depot          shared Julia depot present, readable by uid 1500, and
+#                  warmed for the Julia the image pins (else every job runs
+#                  cold: 3m13s vs 16s per container for the smallest package)
 #   token          broker token-mint SMOKE TEST (ea-token --dry-run, no network)
 #   journals       stale events / failed systemd units / suspend hygiene
 #   orphans        local agent branches with no obvious owner (full check: sync)
@@ -21,7 +24,7 @@
 # Usage:
 #   scripts/doctor.sh [--notify] [--check <name>] [--quiet]
 #     --notify           push the summary off-host via $EA_NOTIFY_CMD
-#     --check <name>     run only one check (disk|docker|token|journals|
+#     --check <name>     run only one check (disk|docker|depot|token|journals|
 #                        orphans|tailscale|sandbox|egress); repeatable
 #     --quiet            print only problems + the final summary
 set -euo pipefail
@@ -69,7 +72,7 @@ while [ $# -gt 0 ]; do
     *) warn "unknown arg: $1"; exit 2 ;;
   esac
 done
-[ -n "$CHECKS" ] || CHECKS="disk docker token journals orphans tailscale sandbox egress"
+[ -n "$CHECKS" ] || CHECKS="disk docker depot token journals orphans tailscale sandbox egress"
 
 # --- findings accumulation --------------------------------------------------
 # Each finding: "<severity>\t<check>\t<message>". Severity: blocked > warn > ok.
@@ -122,6 +125,52 @@ check_docker() {
     fi
   else
     record warn docker "EA_IMAGE unset in host.env"
+  fi
+}
+
+# --- 2b. shared Julia depot -------------------------------------------------
+# A missing or mis-warmed depot does not break jobs, it just makes every one of
+# them pay a full cold precompile — measured at 3m13s for the org's SMALLEST
+# package versus 16s warm, per container, every night. That is invisible from the
+# outside, which is exactly why it needs a check.
+#
+# The two failure modes that produce a silently useless depot, both hit here
+# during development:
+#   * NOT READABLE by uid 1500 (the job uid) -> jobs fall back to cold;
+#   * warmed for a DIFFERENT Julia than the image pins, or warmed at a different
+#     path, so the version-keyed precompile caches never match.
+check_depot() {
+  local depot="${EA_JULIA_DEPOT:-$EA_ROOT/cache/julia-depot}"
+  if [ ! -d "$depot" ]; then
+    record warn depot "no shared depot at \$EA_JULIA_DEPOT — every job precompiles cold (run scripts/warm-depot.sh)"
+    return
+  fi
+  if [ ! -d "$depot/registries" ]; then
+    record warn depot "depot exists but was never warmed (no registries/) — run scripts/warm-depot.sh"
+    return
+  fi
+  if ! find "$depot" -maxdepth 0 -perm -o=rx >/dev/null 2>&1; then
+    record blocked depot "depot not readable by uid 1500 — jobs silently run cold (chmod -R a+rX)"
+    return
+  fi
+
+  local size; size="$(du -sh -- "$depot" 2>/dev/null | cut -f1)"
+  # Compare the image's pinned Julia against the depot's compiled/ dirs.
+  local image_julia="" want_dir=""
+  if [ -n "$EA_IMAGE" ] && command -v docker >/dev/null 2>&1 \
+     && docker image inspect "$EA_IMAGE" >/dev/null 2>&1; then
+    image_julia="$(docker run --rm "$EA_IMAGE" cat /etc/julia-version 2>/dev/null || true)"
+  fi
+  if [ -n "$image_julia" ]; then
+    want_dir="v${image_julia%.*}"
+    if [ -d "$depot/compiled/$want_dir" ]; then
+      record ok depot "warmed for julia $image_julia ($want_dir), $size, readable by uid 1500"
+    else
+      local have; have="$(cd "$depot/compiled" 2>/dev/null && echo v* || echo none)"
+      record warn depot "depot has compiled/$have but the image pins julia $image_julia ($want_dir) — no precompile reuse; re-run scripts/warm-depot.sh"
+    fi
+  else
+    record warn depot "depot present ($size) but EA_IMAGE unavailable, so its julia version could not be compared"
   fi
 }
 
@@ -350,6 +399,7 @@ check_egress() {
 # --- run selected checks ----------------------------------------------------
 want disk      && check_disk      || true
 want docker    && check_docker    || true
+want depot     && check_depot     || true
 want token     && check_token     || true
 want journals  && check_journals  || true
 want orphans   && check_orphans   || true

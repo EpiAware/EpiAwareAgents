@@ -18,7 +18,7 @@
 #   ea-spawn --job-id ID --job-kind KIND --repo OWNER/REPO \
 #            --tier low|mid|high --role reader|actor|reviewer \
 #            [--ref GITREF] [--task-file HOSTPATH] [--max-turns N] \
-#            [--unit-timeout SECONDS] [--effort E] \
+#            [--unit-timeout SECONDS] [--setup-timeout SECONDS] [--effort E] \
 #            [--auth-mode subscription|api] [--dry-run]
 #
 # The GH installation token is read from env EA_GH_TOKEN (preferred) or, if
@@ -79,7 +79,7 @@ HARNESS_MOUNT="$EA_CODE_ROOT/EpiAwareAgents"
 
 # --- parse args -------------------------------------------------------------
 JOB_ID="" KIND="" REPO="" TIER="" ROLE="" REF="" TASK_FILE=""
-MAX_TURNS="" UNIT_TIMEOUT="" EFFORT="" AUTH_MODE="subscription"
+MAX_TURNS="" UNIT_TIMEOUT="" SETUP_TIMEOUT="" EFFORT="" AUTH_MODE="subscription"
 TOKEN_FILE="" DRY=0
 
 while [ $# -gt 0 ]; do
@@ -93,6 +93,7 @@ while [ $# -gt 0 ]; do
     --task-file)    TASK_FILE="${2:-}";    shift 2 ;;
     --max-turns)    MAX_TURNS="${2:-}";    shift 2 ;;
     --unit-timeout) UNIT_TIMEOUT="${2:-}"; shift 2 ;;
+    --setup-timeout) SETUP_TIMEOUT="${2:-}"; shift 2 ;;
     --effort)       EFFORT="${2:-}";       shift 2 ;;
     --auth-mode)    AUTH_MODE="${2:-}";    shift 2 ;;
     --token-file)   TOKEN_FILE="${2:-}";   shift 2 ;;
@@ -117,6 +118,7 @@ if [ -n "$REF" ]; then
 fi
 if [ -n "$MAX_TURNS" ];   then case "$MAX_TURNS"   in *[!0-9]*) die "invalid --max-turns" ;; esac; fi
 if [ -n "$UNIT_TIMEOUT" ];then case "$UNIT_TIMEOUT" in *[!0-9]*) die "invalid --unit-timeout" ;; esac; fi
+if [ -n "$SETUP_TIMEOUT" ];then case "$SETUP_TIMEOUT" in *[!0-9]*) die "invalid --setup-timeout" ;; esac; fi
 if [ -n "$EFFORT" ]; then case "$EFFORT" in low|medium|high|xhigh) : ;; *) die "invalid --effort" ;; esac; fi
 
 REPO_NAME="${REPO#EpiAware/}"
@@ -266,6 +268,7 @@ umask 077
   [ -n "$MAX_TURNS" ]  && printf 'EA_MAX_TURNS=%s\n' "$MAX_TURNS"
   [ -n "$EFFORT" ]     && printf 'EA_EFFORT=%s\n' "$EFFORT"
   [ -n "$UNIT_TIMEOUT" ] && printf 'EA_TIMEOUT_S=%s\n' "$UNIT_TIMEOUT"
+  [ -n "$SETUP_TIMEOUT" ] && printf 'EA_SETUP_TIMEOUT_S=%s\n' "$SETUP_TIMEOUT"
   [ -n "$TASK_FILE" ]  && printf 'EA_TASK_FILE=%s\n' "/workspace/.ea-task.json"
   # metered fallback: pass the API key only in api mode, only via env-file
   [ "$AUTH_MODE" = "api" ] && [ -n "${EA_ANTHROPIC_API_KEY:-}" ] && \
@@ -305,9 +308,15 @@ if command -v shred >/dev/null 2>&1; then shred -u -- "$ENVFILE"; else rm -f -- 
 docker start "$cid" >/dev/null || die "docker start failed"
 
 # --- backstop watchdog + wait for exit --------------------------------------
+# The outer watchdog must cover BOTH phases the container runs: environment
+# preparation (harness/bin/run-job, budget --setup-timeout) and then the model
+# call (budget --unit-timeout). Sizing it from --unit-timeout alone would kill a
+# healthy container mid-precompile and report it as a model timeout — the exact
+# misattribution that made cold Julia builds look like agent failures.
 watchdog=""
 if [ -n "$UNIT_TIMEOUT" ]; then
-  ( sleep "$((UNIT_TIMEOUT + 90))"; docker stop --time 60 "$cid" >/dev/null 2>&1 || true ) &
+  outer=$((UNIT_TIMEOUT + ${SETUP_TIMEOUT:-0} + 90))
+  ( sleep "$outer"; docker stop --time 60 "$cid" >/dev/null 2>&1 || true ) &
   watchdog=$!
 fi
 

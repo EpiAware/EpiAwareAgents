@@ -23,6 +23,11 @@ esac
 ROLE="${EA_ROLE:?EA_ROLE must be set (reader|actor|reviewer)}"
 case "$ROLE" in reader|actor|reviewer) : ;; *) die "invalid EA_ROLE: '$ROLE'" ;; esac
 
+# ea-spawn sets this to /workspace in the container; default keeps a bare
+# `run-job` usable on the host for tests.
+EA_WORKDIR="${EA_WORKDIR:-$PWD}"
+export EA_WORKDIR
+
 # The whole repo is mounted read-only at /harness (DESIGN §4.3). Job dirs are
 # numbered NN-<kind>; resolve this kind's dir by glob so run-job needs no
 # hard-coded NN→kind table.
@@ -51,6 +56,66 @@ export EA_SYSTEM_PROMPT="$prompt"
 if [ -r "$JOBDIR/schema.json" ]; then
   export EA_OUTPUT_SCHEMA="$JOBDIR/schema.json"
 fi
+
+# --- prepare the build environment BEFORE the model clock starts ------------
+# Why this exists: `EA_TIMEOUT_S` is the budget for the MODEL's work, but a Julia
+# package must be instantiated and precompiled before any test can run, and that
+# cost is both large and highly variable (measured: ~3 minutes cold for the
+# smallest package in the org, far more for the Turing-based ones; ~50 seconds
+# with a warm shared depot). Charging it to the model's budget meant an unlucky
+# cold start silently ate most of the time the actor had to do its actual job,
+# and presented as "the agent ran out of turns" rather than "the environment took
+# too long".
+#
+# So setup runs here, first, under its OWN budget (`EA_SETUP_TIMEOUT_S`), and the
+# model timeout starts clean afterwards. Setup failure is NOT job failure: a
+# package that cannot resolve is reported and the model still runs (it can read
+# code and reason, it just cannot run tests), because a red job with no diff is
+# less useful than a job that says exactly what was unavailable.
+#
+# Skipped entirely for the `reader` role, which never builds anything.
+prepare_julia_env() {
+  [ -r "$EA_WORKDIR/Project.toml" ] || return 0
+  command -v julia >/dev/null 2>&1 || return 0
+
+  local budget="${EA_SETUP_TIMEOUT_S:-1800}"
+  local started ended elapsed rc=0
+  started="$(date +%s)"
+  printf 'run-job: preparing Julia environment (budget %ss, depot %s)\n' \
+    "$budget" "${JULIA_DEPOT_PATH:-<default>}" >&2
+
+  set +e
+  timeout --signal=INT --kill-after=60 "${budget}s" \
+    julia --project="$EA_WORKDIR" -e '
+      using Pkg
+      Pkg.instantiate()
+      Pkg.precompile()
+    ' >&2
+  rc=$?
+  set -e
+
+  ended="$(date +%s)"
+  elapsed=$((ended - started))
+  export EA_SETUP_SECONDS="$elapsed"
+  if [ "$rc" -eq 0 ]; then
+    export EA_SETUP_STATUS=ok
+    printf 'run-job: Julia environment ready in %ss\n' "$elapsed" >&2
+  elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] || [ "$rc" -eq 130 ]; then
+    export EA_SETUP_STATUS=timeout
+    printf 'run-job: Julia setup hit its %ss budget after %ss — continuing without a built environment (tests will not run)\n' \
+      "$budget" "$elapsed" >&2
+  else
+    export EA_SETUP_STATUS=failed
+    printf 'run-job: Julia setup failed (exit %s) after %ss — continuing; tests will not run\n' \
+      "$rc" "$elapsed" >&2
+  fi
+  return 0
+}
+
+case "$ROLE" in
+  actor|reviewer) prepare_julia_env ;;
+  *)              export EA_SETUP_STATUS=skipped EA_SETUP_SECONDS=0 ;;
+esac
 
 # Hand off. harness/run validates EA_HARNESS/EA_TIER/EA_ROLE and execs the
 # adapter, which owns the exit code (0 ok / 10 task-fail / 20 harness / 30 timeout).

@@ -20,23 +20,30 @@
 #
 # DELIBERATELY NOT A DOCKER VOLUME, NOT AN IMAGE LAYER
 #
-# A plain host directory: it must outlive image rebuilds, be warmable by the
-# host's own Julia without docker, and be inspectable with `du` and `ls`. Baking
+# A plain host directory: it must outlive image rebuilds, be inspectable with
+# `du` and `ls`, and be prunable without docker's storage layer in the way. Baking
 # packages into the image instead would rebuild ~GB of layers on every version
 # bump and still go cold whenever the resolved dependency set moved.
 #
-# WHAT SHARING IS AND IS NOT VERSION-SENSITIVE
+# WHY THE WARMING RUNS INSIDE THE RUNNER IMAGE
 #
-#   * `packages/`, `artifacts/`, `registries/`, `clones/` are version-INDEPENDENT
-#     source and artifact content. Sharing these removes the DOWNLOADS for any
-#     Julia version.
-#   * `compiled/` is keyed by Julia version (`compiled/vX.Y/`). Sharing it removes
-#     the PRECOMPILATION, but only for a container running that same X.Y.
+# This script warms the depot by running Julia IN A CONTAINER from the same
+# EA_IMAGE the jobs use, with the depot bind-mounted read-WRITE at exactly the
+# path jobs see it read-only (/opt/julia-depot-shared). Warming with the host's
+# own Julia instead looks simpler and measurably does not work:
 #
-# So a version mismatch between this depot and containers/Dockerfile.agent's
-# JULIA_VERSION degrades rather than breaks: downloads are still reused,
-# precompilation is not. `scripts/doctor.sh --check depot` reports the mismatch
-# because the difference is minutes per job and is otherwise invisible.
+#   * Julia's precompile caches record the ABSOLUTE PATHS of the sources they
+#     were built from. A depot warmed at ${EA_ROOT}/cache/julia-depot but mounted
+#     at /opt/julia-depot-shared is a different path, so the caches miss.
+#     Measured: warming on the host gave 60/141 packages reused; warming in the
+#     image at the mount path gives near-complete reuse.
+#   * Precompile caches are also keyed by Julia VERSION, so the host's juliaup
+#     release and the image's pinned JULIA_VERSION must agree. Running inside the
+#     image makes them agree by construction rather than by convention.
+#
+# What is and is not version-sensitive, for reference: `packages/`, `artifacts/`,
+# `registries/` and `clones/` are version-independent source content, so those
+# downloads are reused regardless; only `compiled/vX.Y/` is version-keyed.
 #
 # SECURITY POSTURE
 #
@@ -44,9 +51,10 @@
 # job-specific, nothing an untrusted input chose. It is mounted `ro` AND is only
 # ever the second depot entry, so a compromised job cannot poison it for the next
 # job (two independent reasons, per DESIGN §4.1 "assume every injection
-# succeeds"). It is world-READABLE by design, because containers run as uid 1500
+# succeeds"). It is world-READABLE by design, because jobs run as uid 1500
 # while this script runs as the operator or `epiagent`; it is never
-# world-writable. Nothing here is on the model's path: no job invokes this script.
+# world-writable, and it is owned by the host user rather than the job uid.
+# Nothing here is on the model's path: no job invokes this script.
 #
 # USAGE
 #   scripts/warm-depot.sh                 # warm from every fleet repo's mirror
@@ -89,16 +97,18 @@ if [ -n "$ONLY_REPO" ]; then
   esac
 fi
 
-command -v julia >/dev/null 2>&1 || die "julia not found on PATH"
-JULIA_VER="$(julia --version | awk '{print $NF}')"
-JULIA_MINOR="${JULIA_VER%.*}"
+# Warming happens INSIDE the runner image, so docker + EA_IMAGE are what we
+# need; the host's own Julia is irrelevant and deliberately unused (its version
+# and its paths both differ from what jobs will see).
+command -v docker >/dev/null 2>&1 || die "docker not found on PATH"
+: "${EA_IMAGE:?EA_IMAGE must be set (the pinned runner image; see deploy/host.env.example)}"
 
 # --- report-only ------------------------------------------------------------
 if [ "$DO_CHECK" -eq 1 ]; then
   say "depot      : $EA_JULIA_DEPOT"
   if [ -d "$EA_JULIA_DEPOT" ]; then
     say "size       : $(du -sh -- "$EA_JULIA_DEPOT" 2>/dev/null | cut -f1)"
-    say "host julia : $JULIA_VER"
+    say "image julia: $(docker run --rm "$EA_IMAGE" cat /etc/julia-version 2>/dev/null || echo '<image unavailable>')"
     for d in "$EA_JULIA_DEPOT"/compiled/v*; do
       [ -d "$d" ] && say "compiled   : $(basename -- "$d")"
     done
@@ -139,26 +149,46 @@ fi
 
 # --- prepare the depot ------------------------------------------------------
 mkdir -p -- "$EA_JULIA_DEPOT"
-export JULIA_DEPOT_PATH="$EA_JULIA_DEPOT"
-# Resolve through the PkgServer only, so warming uses the same path as the
-# containers do and never depends on GitHub release assets — the host the v3
-# egress proxy blocks unconditionally (policy/egress/README.md).
-export JULIA_PKG_SERVER="${JULIA_PKG_SERVER:-https://pkg.julialang.org}"
+
+# Warm inside the runner image, at the SAME mount path jobs will see (see "WHY
+# THE WARMING RUNS INSIDE THE RUNNER IMAGE" above).
+#
+# The warm containers run as the HOST user, not as the job uid 1500: the depot is
+# a host-owned directory, and a container running as 1500 simply cannot write into
+# it (which is what "FAILED to warm" meant on the first attempt here). Jobs only
+# ever READ the depot, so host ownership plus world-read is all they need — and it
+# is strictly better than making the directory writable by the job uid.
+DEPOT_MOUNT=/opt/julia-depot-shared
+WARM_USER="$(id -u):$(id -g)"
+# Depot-only Julia call (registry refresh, gc): no project involved.
+depot_julia() {
+  docker run --rm --user "$WARM_USER" \
+    --cap-drop ALL --security-opt no-new-privileges \
+    --pids-limit 512 --memory 8g --cpus "${EA_WARM_CPUS:-4}" \
+    --network "${EA_WARM_NETWORK:-bridge}" --tmpfs /tmp:size=2g \
+    -e "JULIA_DEPOT_PATH=$DEPOT_MOUNT" \
+    -e "JULIA_PKG_SERVER=${JULIA_PKG_SERVER:-https://pkg.julialang.org}" \
+    -e HOME=/tmp \
+    -v "$EA_JULIA_DEPOT:$DEPOT_MOUNT:rw" \
+    "$EA_IMAGE" julia -e "$1"
+}
 
 if [ "$DO_UPDATE" -eq 1 ]; then
-  say "refreshing registry"
-  julia -e 'using Pkg; Pkg.Registry.update()' || die "registry update failed"
+  say "refreshing registry (in $EA_IMAGE)"
+  depot_julia 'using Pkg; Pkg.Registry.update()' \
+    || die "registry update failed"
 fi
 
 # --- resolve + precompile each package into the shared depot ----------------
-# Each package is resolved in a THROWAWAY copy of its mirror checkout: we want
+# Each package is resolved from a THROWAWAY copy of its mirror checkout: we want
 # its dependency closure in the depot, and we must not leave a Manifest.toml
 # behind anywhere (the fleet's repos do not track one, and 45-deps owns bumps).
 failed=0
 warmed=0
 SCRATCH="$(mktemp -d)"
-cleanup() { rm -rf -- "$SCRATCH"; }
+cleanup() { rm -rf -- "$SCRATCH" 2>/dev/null || true; }
 trap cleanup EXIT
+chmod 0755 -- "$SCRATCH"
 
 for name in "${TARGETS[@]}"; do
   mirror="$EA_MIRRORS/$name.git"
@@ -174,17 +204,32 @@ for name in "${TARGETS[@]}"; do
     continue
   fi
   [ -f "$work/Project.toml" ] || { say "skip $name (no Project.toml)"; continue; }
+  # The container needs to WRITE a resolved Manifest into the project dir, so it
+  # gets its own writable copy; the checkout itself stays untouched.
+  chmod -R a+rwX -- "$work"
 
   say "warming $name"
   if timeout --signal=INT --kill-after=60 "${EA_JULIA_WARM_TIMEOUT_S}s" \
-      julia --project="$work" -e '
-        using Pkg
-        Pkg.instantiate()
-        Pkg.precompile()
-      ' >/dev/null 2>&1; then
+      docker run --rm --user "$WARM_USER" \
+        --cap-drop ALL --security-opt no-new-privileges \
+        --pids-limit 512 --memory 8g --cpus "${EA_WARM_CPUS:-4}" \
+        --network "${EA_WARM_NETWORK:-bridge}" --tmpfs /tmp:size=2g \
+        -e "JULIA_DEPOT_PATH=$DEPOT_MOUNT" \
+        -e "JULIA_PKG_SERVER=${JULIA_PKG_SERVER:-https://pkg.julialang.org}" \
+        -e HOME=/tmp \
+        -v "$EA_JULIA_DEPOT:$DEPOT_MOUNT:rw" \
+        -v "$work:/warm-rw:rw" \
+        "$EA_IMAGE" julia --project=/warm-rw -e '
+          using Pkg
+          Pkg.instantiate()
+          Pkg.precompile()
+        ' >"$SCRATCH/$name.warmlog" 2>&1; then
     warmed=$((warmed + 1))
   else
     say "FAILED to warm $name (left cold; jobs on it will precompile themselves)"
+    # Show why. Swallowing this made a uid/permission problem look like a Julia
+    # resolution problem, which cost an hour the first time.
+    tail -n 5 -- "$SCRATCH/$name.warmlog" 2>/dev/null | sed 's/^/  warm: /' >&2 || true
     failed=$((failed + 1))
   fi
 done
@@ -192,19 +237,20 @@ done
 # --- prune content nothing resolves any more ---------------------------------
 if [ "$DO_PRUNE" -eq 1 ]; then
   say "pruning orphaned depot content"
-  julia -e 'using Pkg, Dates; Pkg.gc(; collect_delay=Day(0))' >/dev/null 2>&1 \
-    || say "Pkg.gc() failed (non-fatal)"
+  depot_julia 'using Pkg, Dates; Pkg.gc(; collect_delay=Day(0))' \
+    >/dev/null 2>&1 || say "Pkg.gc() failed (non-fatal)"
 fi
 
 # --- make it readable by the container uid (1500) ---------------------------
-# Julia creates package trees mode 0500/0400 and, depending on the operator's
-# umask, parent dirs without group/other execute. uid 1500 inside the container
-# then gets EACCES on stat() and the whole benefit silently disappears behind a
-# confusing Pkg error. Add read+traverse for everyone; add write for no one.
-chmod -R a+rX -- "$EA_JULIA_DEPOT"
+# The warm containers already run as 1500, so ownership is right; this only
+# guarantees the TRAVERSE bits on every directory, since a missing o+x anywhere
+# on the path makes the whole depot invisible to a job and the benefit silently
+# disappears behind a confusing Pkg error.
+chmod -R a+rX -- "$EA_JULIA_DEPOT" 2>/dev/null || true
 find "$EA_JULIA_DEPOT" -type d -exec chmod a+rx {} + 2>/dev/null || true
 
-say "warmed $warmed/${#TARGETS[@]} package(s); julia $JULIA_VER (compiled/v$JULIA_MINOR)"
+IMAGE_JULIA="$(docker run --rm "$EA_IMAGE" cat /etc/julia-version 2>/dev/null || echo unknown)"
+say "warmed $warmed/${#TARGETS[@]} package(s); image julia $IMAGE_JULIA"
 say "size $(du -sh -- "$EA_JULIA_DEPOT" 2>/dev/null | cut -f1) at $EA_JULIA_DEPOT"
 if [ "$failed" -gt 0 ]; then
   say "$failed package(s) did not warm — see above"

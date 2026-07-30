@@ -36,10 +36,17 @@ EnvironmentFile=-/etc/epiaware-agent/host.env.local
 # constrained to a safe charset); agentctl re-validates the job name.
 ExecStart=/opt/epiaware-agent/EpiAwareAgents/bin/agentctl %i
 
-# A per-job wall-clock ceiling as a backstop; agentctl also enforces its own,
-# finer, per-job timeout (DESIGN §7.2). SIGINT first, 60s to wind down, then
-# SIGKILL — matches the "SIGINT-first with 60s wind-down" rule (DESIGN §5.1).
-TimeoutStartSec=5400
+# A per-job wall-clock ceiling as a BACKSTOP only; agentctl enforces the finer,
+# policy-driven per-job timeout (policy/caps.yaml `job_timeouts_minutes`).
+# SIGINT first, 60s to wind down, then SIGKILL (DESIGN §5.1).
+#
+# This MUST stay above the largest value agentctl can use, or systemd kills the
+# job first and the fleet's own timeout handling — the clean stop, the event, the
+# attention item — never runs, so a slow job looks like a crash. agentctl's
+# ceiling is TIMEOUT_MAX_S (12h); `implement` is 3h in policy today, and Julia
+# precompilation makes real durations variable. 12h + slack keeps systemd the
+# outermost bound rather than a competing one.
+TimeoutStartSec=44100
 KillSignal=SIGINT
 TimeoutStopSec=60
 Restart=no

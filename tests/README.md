@@ -68,9 +68,36 @@ tests/
     │                              + schema.json per job-kind × role
     ├── test_report_pipeline.py    jobs/70-report/aggregate.py ->
     │                              deploy/reports-repo/site/build.py --validate
-    └── test_mentions_selftest.py  reuses bin/lib_mentions.py's own
-                                   authorization-table self-tests
+    ├── test_mentions_selftest.py  reuses bin/lib_mentions.py's own
+    │                              authorization-table self-tests
+    ├── test_claude_adapter_schema.py
+    │                              how the REAL CLI is invoked — the one seam
+    │                              the mock cannot see (see below)
+    ├── test_repos_policy.py       policy/repos.yaml names repos that exist,
+    │                              and authz actually resolves for each
+    └── test_container_contract.py shared Julia depot wiring, writable-config
+                                   redirects, and the separate setup budget
 ```
+
+## The blind spot this suite had
+
+Running every job through `harness/adapters/mock` is what makes the pipeline
+testable for free, but it means **nothing here exercises how the real `claude`
+CLI is invoked**. Three faults shipped in that one seam simultaneously — a
+`--json-schema` given a path instead of inline JSON, a `$schema` ref the CLI
+cannot resolve, and a `sed` expression that discarded the only error output — and
+the suite was green throughout. Every reader-role job would have failed on its
+first live run.
+
+`test_claude_adapter_schema.py` closes that gap by putting a **fake `claude` on
+PATH that records its own argv**, so the adapter's real argument shape is asserted
+without a model call. When you add a flag to the adapter, assert it there.
+
+The same reasoning drives `test_repos_policy.py` and
+`test_container_contract.py`: both cover things that fail *silently* rather than
+loudly. A repo list full of names that do not exist parses fine and selects
+nothing; a shared depot that stops applying errors nowhere and just makes every
+job three minutes slower.
 
 `harness/adapters/fixtures/` (sibling to this directory, **not** under
 `tests/`) is the mock **adapter's own** fixture set — it is what a real job's

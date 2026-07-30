@@ -140,7 +140,11 @@ check_docker() {
 #   * warmed for a DIFFERENT Julia than the image pins, or warmed at a different
 #     path, so the version-keyed precompile caches never match.
 check_depot() {
-  local depot="${EA_JULIA_DEPOT:-$EA_ROOT/cache/julia-depot}"
+  local depot="${EA_JULIA_DEPOT-$EA_ROOT/cache/julia-depot}"
+  if [ -z "$depot" ]; then
+    record warn depot "depot sharing switched off (EA_JULIA_DEPOT empty) — every job precompiles cold, deliberately"
+    return
+  fi
   if [ ! -d "$depot" ]; then
     record warn depot "no shared depot at \$EA_JULIA_DEPOT — every job precompiles cold (run scripts/warm-depot.sh)"
     return

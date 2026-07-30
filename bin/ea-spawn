@@ -71,7 +71,7 @@ EA_ENTRYPOINT="${EA_ENTRYPOINT:-/harness/bin/run-job}"   # DESIGN §4.3
 #
 # Unset or missing => the mount is skipped and jobs run cold but correct. This is
 # a performance mechanism and must never be a hard dependency.
-EA_JULIA_DEPOT="${EA_JULIA_DEPOT:-$EA_ROOT/cache/julia-depot}"
+EA_JULIA_DEPOT="${EA_JULIA_DEPOT-$EA_ROOT/cache/julia-depot}"
 EA_JULIA_DEPOT_MOUNT=/opt/julia-depot-shared
 
 HARNESS_MOUNT="$EA_CODE_ROOT/EpiAwareAgents"

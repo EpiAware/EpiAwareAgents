@@ -74,7 +74,7 @@ say() { printf 'warm-depot: %s\n' "$*"; }
 
 : "${EA_ROOT:?EA_ROOT must be set (see deploy/host.env.example)}"
 EA_MIRRORS="${EA_MIRRORS:-$EA_ROOT/mirrors}"
-EA_JULIA_DEPOT="${EA_JULIA_DEPOT:-$EA_ROOT/cache/julia-depot}"
+EA_JULIA_DEPOT="${EA_JULIA_DEPOT-$EA_ROOT/cache/julia-depot}"
 EA_JULIA_WARM_TIMEOUT_S="${EA_JULIA_WARM_TIMEOUT_S:-3600}"
 
 ONLY_REPO=""
@@ -100,6 +100,7 @@ fi
 # Warming happens INSIDE the runner image, so docker + EA_IMAGE are what we
 # need; the host's own Julia is irrelevant and deliberately unused (its version
 # and its paths both differ from what jobs will see).
+[ -n "$EA_JULIA_DEPOT" ] || die "EA_JULIA_DEPOT is empty — depot sharing is switched off; nothing to warm"
 command -v docker >/dev/null 2>&1 || die "docker not found on PATH"
 : "${EA_IMAGE:?EA_IMAGE must be set (the pinned runner image; see deploy/host.env.example)}"
 

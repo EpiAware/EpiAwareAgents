@@ -206,9 +206,9 @@ GH_TOKEN="${GH_TOKEN%%$'\n'*}"   # single line only
 #     "IOError: stat(...): permission denied (EACCES)", which surfaces as an
 #     unhelpful Pkg error rather than a permissions one;
 #   * a version-keyed `compiled/vX.Y` dir exists, i.e. it was actually
-# PRECOMPILED     rather than merely populated with package sources — the
-# downloads are the     cheap half, the precompilation is what costs the
-# minutes. Any miss is a WARNING, never fatal: jobs then run cold but correct.
+#     PRECOMPILED rather than merely populated with package sources — the
+#     downloads are the cheap half, the precompilation is what costs the minutes.
+# Any miss is a WARNING, never fatal: jobs then run cold but correct.
 DEPOT_SHARED=0
 DEPOT_SKIP_REASON=""
 if [ -z "$EA_JULIA_DEPOT" ]; then

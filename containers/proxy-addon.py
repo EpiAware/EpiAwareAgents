@@ -5,18 +5,18 @@
 #
 # WHAT THIS ENFORCES (in order, on every request):
 #   1. UNCONDITIONAL forbidden-host block. *.github.io,
-# raw.githubusercontent.com,      gist.githubusercontent.com,
-# objects.githubusercontent.com are refused no      matter what any allowlist
-# file says. These are "user content" hosts: a      compromised job can make
-# GitHub itself serve attacker-chosen bytes back      from a path anyone can
-# write to (a gist, a Pages site, a raw blob), and a      host-only HTTPS
-# CONNECT allowlist that merely permits "github.com-family"      traffic cannot
-# see this — it is a path-based exfil/inbound channel that      needs a
-# TLS-terminating proxy to even observe (redteam M3). This is the
-# load-bearing v3 control; everything else here is least-privilege on top.   2.
-# Host+path allowlist, read from policy/egress/<jobkind>.txt (mounted
-# read-only). See "JOB-KIND SCOPING" below for what "<jobkind>" means in
-# practice today.
+#      raw.githubusercontent.com, gist.githubusercontent.com and
+#      objects.githubusercontent.com are refused no matter what any allowlist
+#      file says. These are "user content" hosts: a compromised job can make
+#      GitHub itself serve attacker-chosen bytes back from a path anyone can
+#      write to (a gist, a Pages site, a raw blob), and a host-only HTTPS
+#      CONNECT allowlist that merely permits "github.com-family" traffic cannot
+#      see this — it is a path-based exfil/inbound channel that needs a
+#      TLS-terminating proxy to even observe (redteam M3). This is the
+#      load-bearing v3 control; everything else here is least-privilege on top.
+#   2. Host+path allowlist, read from policy/egress/<jobkind>.txt (mounted
+#      read-only). See "JOB-KIND SCOPING" below for what "<jobkind>" means in
+#      practice today.
 #
 # Every request is logged (method, host, path, decision, reason) as one JSON
 # line to stdout (docker logs) and, best-effort, to a log file — this is the

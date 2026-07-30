@@ -39,12 +39,12 @@
 #
 #   * Julia's precompile caches record the ABSOLUTE PATHS of the sources they
 #     were built from. A depot warmed at ${EA_ROOT}/cache/julia-depot but
-# mounted     at /opt/julia-depot-shared is a different path, so the caches
-# miss.     Measured: warming on the host gave 60/141 packages reused; warming
-# in the     image at the mount path gives near-complete reuse.   * Precompile
-# caches are also keyed by Julia VERSION, so the host's juliaup     release and
-# the image's pinned JULIA_VERSION must agree. Running inside the     image
-# makes them agree by construction rather than by convention.
+#     mounted at /opt/julia-depot-shared is a different path, so the caches
+#     miss. Measured: warming on the host gave 60/141 packages reused; warming
+#     in the image at the mount path gives near-complete reuse.
+#   * Precompile caches are also keyed by Julia VERSION, so the host's juliaup
+#     release and the image's pinned JULIA_VERSION must agree. Running inside
+#     the image makes them agree by construction rather than by convention.
 #
 # What is and is not version-sensitive, for reference: `packages/`,
 # `artifacts/`, `registries/` and `clones/` are version-independent source

@@ -152,8 +152,12 @@ print(int(e.group(1)) * 60)
 
 SETUP_CAP_S="$(caps_minutes setup_minutes || true)"
 MODEL_CAP_S="$(caps_minutes model_minutes || true)"
+# Fallbacks must match the file's values, not undercut them: a 3600s fallback
+# clamped the difficulty ramp's own 7200s ceiling whenever caps.yaml was missing
+# or unparseable — i.e. it reintroduced, on the failure path, exactly the problem
+# raising model_minutes to 120 was meant to fix.
 case "${SETUP_CAP_S:-}" in ''|*[!0-9]*) SETUP_CAP_S=1800 ;; esac
-case "${MODEL_CAP_S:-}" in ''|*[!0-9]*) MODEL_CAP_S=3600 ;; esac
+case "${MODEL_CAP_S:-}" in ''|*[!0-9]*) MODEL_CAP_S=7200 ;; esac
 
 if [ -z "$SETUP_TIMEOUT" ]; then
   case "$ROLE" in

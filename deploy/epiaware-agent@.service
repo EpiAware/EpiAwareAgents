@@ -42,11 +42,12 @@ ExecStart=/opt/epiaware-agent/EpiAwareAgents/bin/agentctl %i
 #
 # This MUST stay above the largest value agentctl can use, or systemd kills the
 # job first and the fleet's own timeout handling — the clean stop, the event, the
-# attention item — never runs, so a slow job looks like a crash. agentctl's
-# ceiling is TIMEOUT_MAX_S (12h); `implement` is 3h in policy today, and Julia
-# precompilation makes real durations variable. 12h + slack keeps systemd the
-# outermost bound rather than a competing one.
-TimeoutStartSec=44100
+# attention item — never runs, so a slow job looks like a crash. It must also not
+# be so loose that a WEDGED agentctl (hung `docker wait`, stuck flock) idles into
+# the next night's windows, since Restart=no means nothing retries it. agentctl's
+# ceiling is TIMEOUT_MAX_S (5h, itself sized to the largest value policy uses);
+# this sits just above it.
+TimeoutStartSec=18600
 KillSignal=SIGINT
 TimeoutStopSec=60
 Restart=no

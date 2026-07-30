@@ -75,10 +75,6 @@ class AdapterArgvCase(TempDirCase):
             fh.write(FAKE_CLAUDE)
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IXUSR | stat.S_IXGRP)
 
-        if setup is not None:
-            with open(os.path.join(workdir, ".ea-setup.json"), "w") as fh:
-                json.dump(setup, fh)
-
         task_file = os.path.join(root, "task.json")
         with open(task_file, "w") as fh:
             json.dump({"issues": []}, fh)
@@ -93,6 +89,12 @@ class AdapterArgvCase(TempDirCase):
             "EA_TASK_FILE": task_file,
             "FAKE_CLAUDE_ARGV": argv_dump,
         }
+        if setup is not None:
+            # Passed through the ENVIRONMENT, not a file: $EA_WORKDIR is writable
+            # by the model, so an artifact there can be tampered with and can be
+            # swept into the change by `git add -A`.
+            env["EA_SETUP_STATUS"] = str(setup.get("status", ""))
+            env["EA_SETUP_SECONDS"] = str(setup.get("seconds", ""))
         if suffix is not None:
             env["EA_SYSTEM_PROMPT_SUFFIX"] = suffix
         if system_prompt is not None:
@@ -229,13 +231,14 @@ class TestResultTranslation(AdapterArgvCase):
 
     def test_setup_outcome_is_carried_into_usage(self):
         """Environment-preparation time must be reportable SEPARATELY, or a
-        three-minute cold build reads as a slow model."""
+        three-minute cold build reads as a slow model. Carried via the env, never
+        a file in the model-writable workspace."""
         _, _, result, _ = self._run_adapter(
             setup={"status": "timeout", "seconds": 1800})
         self.assertEqual(result["usage"]["setup_status"], "timeout")
         self.assertEqual(result["usage"]["setup_seconds"], 1800)
 
-    def test_missing_setup_file_defaults_to_skipped(self):
+    def test_absent_setup_info_defaults_to_skipped(self):
         _, _, result, _ = self._run_adapter()
         self.assertEqual(result["usage"]["setup_status"], "skipped")
         self.assertEqual(result["usage"]["setup_seconds"], 0)

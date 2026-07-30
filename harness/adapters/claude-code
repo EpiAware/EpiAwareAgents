@@ -120,9 +120,12 @@ READ_TOOLS=(
 # Local test/build runners, shared by `actor` and `reviewer`. One list so the
 # two roles cannot drift apart: an actor that cannot run what the reviewer runs
 # will hand over a change it never executed. Julia only — the org ships no R.
+# Only runners the image actually HAS (containers/Dockerfile.agent): granting a
+# tool that is not installed just turns a denial into a "command not found" the
+# model then works around. `pytest` was granted and is not installed.
 TEST_TOOLS=(
   "Bash(julia:*)"
-  "Bash(pytest:*)" "Bash(make test:*)" "Bash(make:*)"
+  "Bash(make test:*)" "Bash(make:*)"
 )
 
 case "$EA_ROLE" in
@@ -286,11 +289,16 @@ def load_json(path):
 
 wrapper = load_json(out_path)
 
-# Environment-preparation outcome, written by bin/run-job before the model ran.
-# Carried in `usage` so a three-minute cold build is visible on the report as
-# setup time instead of disappearing into the model's duration (or, worse, being
-# read as the model being slow).
-setup = load_json(os.path.join(os.path.dirname(result_path), ".ea-setup.json"))
+# Environment-preparation outcome, exported by bin/run-job before the model ran.
+# Carried in `usage` so a three-minute cold build is visible on the report as setup
+# time instead of disappearing into the model's duration (or being read as a slow
+# model). Taken from the ENVIRONMENT, not from a file in $EA_WORKDIR: that
+# directory is writable by the model, which both invites tampering and risks the
+# artifact being committed into the change.
+setup = {
+    "status": os.environ.get("EA_SETUP_STATUS", "skipped"),
+    "seconds": os.environ.get("EA_SETUP_SECONDS", "0"),
+}
 
 # changed_files: authoritative, from git
 changed = []

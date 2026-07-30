@@ -52,3 +52,9 @@ Thumbs.db
 *~
 .idea/
 .vscode/
+
+# Per-run harness artifacts (never committed; see bin/run-job)
+.ea-setup.json
+.ea-result.json
+.ea-output.json
+.ea-task.json

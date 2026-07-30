@@ -157,9 +157,6 @@ your turns. Read code and reason normally, make the change only if the design is
 unambiguous without running anything, set any test status to \"not_run\", and say
 plainly in your summary that the environment was unavailable."
 fi
-printf '{"status":"%s","seconds":%s}\n' \
-  "${EA_SETUP_STATUS:-skipped}" "${EA_SETUP_SECONDS:-0}" \
-  > "$EA_WORKDIR/.ea-setup.json" 2>/dev/null || true
 
 # Hand off. harness/run validates EA_HARNESS/EA_TIER/EA_ROLE and execs the
 # adapter, which owns the exit code (0 ok / 10 task-fail / 20 harness / 30

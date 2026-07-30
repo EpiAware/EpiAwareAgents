@@ -166,6 +166,15 @@ class TestSetupBudgetIsSeparate(unittest.TestCase):
         t = self._read(RUN_JOB)
         self.assertRegex(t, r"actor\|reviewer\)\s*prepare_julia_env")
 
+    def test_no_artifact_is_written_into_the_model_workspace(self):
+        """A stray file in $EA_WORKDIR gets swept in by the actor's `git add -A`
+        and then rejected by finish-job as an out-of-set path, losing the unit's
+        work. (One did get committed to this repo before it was caught.)"""
+        t = self._read(RUN_JOB)
+        self.assertNotIn(".ea-setup.json", t,
+                         "setup outcome travels in the environment, not a file "
+                         "in the model-writable workspace")
+
     def test_setup_failure_is_not_job_failure(self):
         """A package that will not resolve should still get a reasoning pass."""
         t = self._read(RUN_JOB)
@@ -201,7 +210,15 @@ class TestJobTimeoutsArePolicyDriven(TempDirCase):
     """agentctl must actually READ policy/caps.yaml, not just happen to agree
     with it. Every shipped policy value equals its built-in fallback, so a test
     that only checks the shipped numbers passes even if the parser is broken —
-    it has to run against a policy that DIFFERS from the built-ins."""
+    it has to run against a policy that DIFFERS from the built-ins.
+
+    Also holds the ceiling-vs-units invariant, since both sides of it live here.
+    """
+
+    @staticmethod
+    def _read(path):
+        with open(path) as fh:
+            return fh.read()
 
     def _timeout_for(self, job, repo_root=None):
         root = self.ea_root()
@@ -234,8 +251,12 @@ class TestJobTimeoutsArePolicyDriven(TempDirCase):
         return repo
 
     def test_shipped_policy_value_is_used(self):
+        with open(CAPS) as fh:
+            caps = fh.read()
+        block = caps[caps.index("job_timeouts_minutes:"):]
+        want = int(re.search(r"^  implement:\s*(\d+)\s*$", block, re.M).group(1))
         got, proc = self._timeout_for("implement")
-        self.assertEqual(got, 180 * 60, proc.stdout + proc.stderr)
+        self.assertEqual(got, want * 60, proc.stdout + proc.stderr)
 
     def test_a_policy_value_differing_from_the_builtin_wins(self):
         """The real assertion: 7 minutes is nothing like doctor's built-in 900s,
@@ -254,6 +275,51 @@ class TestJobTimeoutsArePolicyDriven(TempDirCase):
         got, proc = self._timeout_for("doctor", repo_root=repo)
         self.assertEqual(got, 900)
         self.assertIn("out of bounds", proc.stderr)
+
+    def test_each_job_ceiling_covers_the_units_it_actually_spawns(self):
+        """A job's wall-clock ceiling must exceed the sum of the per-unit budgets
+        it can spend in one run — and a per-unit budget now INCLUDES the setup
+        allowance, because ea-spawn grants every actor/reviewer `setup_minutes` on
+        top of its model budget.
+
+        This is the invariant that broke when setup was budgeted separately:
+        `mentions` at 60 min stopped fitting its own 73-min worst case, so a cold
+        depot would have had agentctl SIGINT the job mid-actor and report a job
+        timeout — the same misattribution the setup split exists to remove, one
+        layer out. Nothing noticed, because per-unit budgets live in
+        jobs/*/run.sh and job ceilings live in policy/caps.yaml.
+        """
+        caps = self._read(CAPS)
+        setup_s = int(re.search(r"setup_minutes:\s*(\d+)", caps).group(1)) * 60
+        ceilings = {}
+        block = caps[caps.index("job_timeouts_minutes:"):]
+        for m in re.finditer(r"^  ([a-z][a-z0-9-]*):\s*(\d+)\s*$", block, re.M):
+            ceilings[m.group(1)] = int(m.group(2)) * 60
+
+        for jobdir in sorted(os.listdir(os.path.join(REPO_ROOT, "jobs"))):
+            run = os.path.join(REPO_ROOT, "jobs", jobdir, "run.sh")
+            if not os.path.exists(run):
+                continue
+            job = jobdir.split("-", 1)[1]
+            if job not in ceilings:
+                continue
+            body = self._read(run)
+            # Literal --unit-timeout values only; variable ones (implement's
+            # difficulty ramp) are bounded by implement.py's own ceiling instead.
+            literals = [int(x) for x in
+                        re.findall(r"--unit-timeout (\d+)", body)]
+            roles = re.findall(r"--role (\w+)", body)
+            builds = sum(1 for r in roles if r in ("actor", "reviewer"))
+            if not literals:
+                continue
+            worst = sum(literals) + builds * setup_s
+
+            self.assertGreaterEqual(
+                ceilings[job], worst,
+                "job_timeouts_minutes[%s] = %ss but its units can spend %ss "
+                "(%s model + %d building unit(s) x %ss setup). agentctl would "
+                "SIGINT the job mid-unit and report a job timeout."
+                % (job, ceilings[job], worst, literals, builds, setup_s))
 
     def test_systemd_ceiling_exceeds_what_agentctl_can_choose(self):
         """Otherwise systemd kills the job first and the fleet's own clean stop,

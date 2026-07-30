@@ -56,13 +56,13 @@ builtin_timeout_for() {
     depot)     echo 14400 ;;
     sync)      echo 1200 ;;
     triage)    echo 3600 ;;
-    mentions)  echo 3600 ;;
+    mentions)  echo 6300 ;;
     design)    echo 5400 ;;
     unstick)   echo 5400 ;;
-    deps)      echo 5400 ;;
-    implement) echo 10800 ;;
+    deps)      echo 7200 ;;
+    implement) echo 14400 ;;
     retro)     echo 2400 ;;
-    escalate)  echo 3600 ;;
+    escalate)  echo 9000 ;;
     report)    echo 1200 ;;
     budget)    echo 600  ;;
     doctor)    echo 900  ;;
@@ -78,7 +78,7 @@ TIMEOUT_MIN_S=60
 # deploy/epiaware-agent@.service's TimeoutStartSec must exceed, and a loose
 # value there means a wedged agentctl (hung `docker wait`, stuck flock) sits
 # until well into the next night with Restart=no.
-TIMEOUT_MAX_S=18000         # 5h
+TIMEOUT_MAX_S=18000         # 5h; >= the largest policy value (implement, 4h)
 
 policy_timeout_for() {
   local job="$1" caps="$REPO_ROOT/policy/caps.yaml"

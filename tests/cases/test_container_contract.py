@@ -80,7 +80,8 @@ class TestSharedDepotWiring(SpawnDryRunCase):
         proc = self._spawn(depot="absent")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("cold", proc.stdout)
-        self.assertIn("warm-depot", proc.stderr + proc.stdout)
+        self.assertIn("depot.sh", proc.stderr + proc.stdout,
+                      "the warning must name the fix, not just the symptom")
 
     def test_unwarmed_directory_is_not_treated_as_a_depot(self):
         """A bare mkdir is not a depot; mounting it would mask the real problem."""
@@ -173,7 +174,7 @@ class TestSetupBudgetIsSeparate(unittest.TestCase):
 
     def test_spawn_watchdog_covers_setup_plus_model(self):
         t = self._read(EA_SPAWN)
-        self.assertRegex(t, r"outer=\$\(\(UNIT_TIMEOUT \+ \$\{SETUP_TIMEOUT:-0\} \+ 90\)\)")
+        self.assertRegex(t, r"outer=\$\(\(UNIT_TIMEOUT \+ SETUP_TIMEOUT \+ 90\)\)")
 
     def test_caps_declares_both_budgets(self):
         t = self._read(CAPS)
@@ -183,28 +184,76 @@ class TestSetupBudgetIsSeparate(unittest.TestCase):
                          "the single combined budget is what conflated Julia "
                          "build time with model time")
 
-    def test_building_jobs_pass_a_setup_budget(self):
-        for job in ("50-implement", "40-unstick", "45-deps", "60-escalate"):
-            t = self._read(os.path.join(REPO_ROOT, "jobs", job, "run.sh"))
-            self.assertIn("--setup-timeout", t,
-                          "%s spawns a container that builds the package but "
-                          "gives it no setup budget" % job)
+    def test_model_cap_does_not_undercut_the_difficulty_ramp(self):
+        """If per_job.model_minutes sits below implement.py's own ceiling, then
+        widening implement_difficulty has no effect on timeouts — ea-spawn's
+        clamp silently undoes it."""
+        caps = self._read(CAPS)
+        model_s = int(re.search(r"model_minutes:\s*(\d+)", caps).group(1)) * 60
+        impl = self._read(os.path.join(REPO_ROOT, "jobs", "50-implement",
+                                       "implement.py"))
+        ramp_ceiling = int(re.search(r"EFFORT_TIMEOUT_CEILING_S\s*=\s*(\d+)",
+                                     impl).group(1))
+        self.assertGreaterEqual(model_s, ramp_ceiling)
 
 
 class TestJobTimeoutsArePolicyDriven(TempDirCase):
-    def _timeout_for(self, job):
-        root = self.ea_root()
-        proc = subprocess.run(
-            [AGENTCTL, "--dry-run", job],
-            env={"PATH": "/usr/bin:/bin", "HOME": root, "EA_ROOT": root},
-            capture_output=True, text=True, timeout=120)
-        m = re.search(r"timeout\s*:\s*(\d+)s", proc.stdout)
-        return int(m.group(1)) if m else None, proc
+    """agentctl must actually READ policy/caps.yaml, not just happen to agree
+    with it. Every shipped policy value equals its built-in fallback, so a test
+    that only checks the shipped numbers passes even if the parser is broken —
+    it has to run against a policy that DIFFERS from the built-ins."""
 
-    def test_policy_value_is_used(self):
-        # policy/caps.yaml sets implement: 180 minutes
+    def _timeout_for(self, job, repo_root=None):
+        root = self.ea_root()
+        env = {"PATH": "/usr/bin:/bin", "HOME": root, "EA_ROOT": root}
+        agentctl = AGENTCTL if repo_root is None else os.path.join(
+            repo_root, "bin", "agentctl")
+        proc = subprocess.run([agentctl, "--dry-run", job], env=env,
+                              capture_output=True, text=True, timeout=120)
+        m = re.search(r"timeout\s*:\s*(\d+)s", proc.stdout)
+        return (int(m.group(1)) if m else None), proc
+
+    def _fake_repo(self, caps_body):
+        """A scratch repo root with our own caps.yaml and a real agentctl."""
+        repo = self.tmp("fakerepo")
+        os.makedirs(os.path.join(repo, "bin"), exist_ok=True)
+        os.makedirs(os.path.join(repo, "policy"), exist_ok=True)
+        os.makedirs(os.path.join(repo, "scripts"), exist_ok=True)
+        with open(AGENTCTL) as src, open(os.path.join(repo, "bin", "agentctl"),
+                                        "w") as dst:
+            dst.write(src.read())
+        os.chmod(os.path.join(repo, "bin", "agentctl"), 0o755)
+        # agentctl resolves scripts/<job>.sh; a stub is enough for --dry-run.
+        stub = os.path.join(repo, "scripts", "doctor.sh")
+        with open(stub, "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(stub, 0o755)
+        # ea-lock/log-event are on PATH via bin/, but --dry-run needs neither.
+        with open(os.path.join(repo, "policy", "caps.yaml"), "w") as fh:
+            fh.write(caps_body)
+        return repo
+
+    def test_shipped_policy_value_is_used(self):
         got, proc = self._timeout_for("implement")
         self.assertEqual(got, 180 * 60, proc.stdout + proc.stderr)
+
+    def test_a_policy_value_differing_from_the_builtin_wins(self):
+        """The real assertion: 7 minutes is nothing like doctor's built-in 900s,
+        so this only passes if policy_timeout_for() genuinely parsed the file."""
+        repo = self._fake_repo("job_timeouts_minutes:\n  doctor: 7\n")
+        got, proc = self._timeout_for("doctor", repo_root=repo)
+        self.assertEqual(got, 7 * 60, proc.stdout + proc.stderr)
+
+    def test_a_missing_policy_block_falls_back_to_the_builtin(self):
+        repo = self._fake_repo("per_job: {comments: 5}\n")
+        got, _ = self._timeout_for("doctor", repo_root=repo)
+        self.assertEqual(got, 900)
+
+    def test_an_out_of_bounds_policy_value_falls_back_and_warns(self):
+        repo = self._fake_repo("job_timeouts_minutes:\n  doctor: 99999\n")
+        got, proc = self._timeout_for("doctor", repo_root=repo)
+        self.assertEqual(got, 900)
+        self.assertIn("out of bounds", proc.stderr)
 
     def test_systemd_ceiling_exceeds_what_agentctl_can_choose(self):
         """Otherwise systemd kills the job first and the fleet's own clean stop,

@@ -36,11 +36,6 @@
 # kind would make the audit trail read `escalate` rather than `unstick`.)
 set -euo pipefail
 
-# Environment-preparation budget, separate from the model wall clock:
-# harness/bin/run-job instantiates + precompiles the package BEFORE the model
-# starts, so a cold Julia build can no longer eat the actor's working time and
-# then present as the model running out of road (policy/caps.yaml per_job).
-SETUP_TIMEOUT="${EA_SETUP_TIMEOUT:-1800}"
 
 HERE="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
 # shellcheck source=/dev/null
@@ -188,8 +183,7 @@ while IFS=$'\t' read -r repo _tier _poll; do
     aws="$(EA_GH_TOKEN="$wtok" ea-spawn \
         --job-id "$item_job_id-a" --job-kind escalate --repo "$repo" \
         --tier mid --role actor --effort medium --ref "$branch" \
-        --task-file "$actortask" --max-turns 30 --unit-timeout 1500 \
-              --setup-timeout "$SETUP_TIMEOUT")"
+        --task-file "$actortask" --max-turns 30 --unit-timeout 1500)"
     arc=$?
     set -e
     if [ "$arc" -ne 0 ] || [ -z "${aws:-}" ]; then

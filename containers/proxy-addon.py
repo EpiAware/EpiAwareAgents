@@ -4,18 +4,19 @@
 # `mitmdump -s proxy-addon.py` inside containers/Dockerfile.proxy.
 #
 # WHAT THIS ENFORCES (in order, on every request):
-#   1. UNCONDITIONAL forbidden-host block. *.github.io, raw.githubusercontent.com,
-#      gist.githubusercontent.com, objects.githubusercontent.com are refused no
-#      matter what any allowlist file says. These are "user content" hosts: a
-#      compromised job can make GitHub itself serve attacker-chosen bytes back
-#      from a path anyone can write to (a gist, a Pages site, a raw blob), and a
-#      host-only HTTPS CONNECT allowlist that merely permits "github.com-family"
-#      traffic cannot see this — it is a path-based exfil/inbound channel that
-#      needs a TLS-terminating proxy to even observe (redteam M3). This is the
-#      load-bearing v3 control; everything else here is least-privilege on top.
-#   2. Host+path allowlist, read from policy/egress/<jobkind>.txt (mounted
-#      read-only). See "JOB-KIND SCOPING" below for what "<jobkind>" means in
-#      practice today.
+#   1. UNCONDITIONAL forbidden-host block. *.github.io,
+# raw.githubusercontent.com,      gist.githubusercontent.com,
+# objects.githubusercontent.com are refused no      matter what any allowlist
+# file says. These are "user content" hosts: a      compromised job can make
+# GitHub itself serve attacker-chosen bytes back      from a path anyone can
+# write to (a gist, a Pages site, a raw blob), and a      host-only HTTPS
+# CONNECT allowlist that merely permits "github.com-family"      traffic cannot
+# see this — it is a path-based exfil/inbound channel that      needs a
+# TLS-terminating proxy to even observe (redteam M3). This is the
+# load-bearing v3 control; everything else here is least-privilege on top.   2.
+# Host+path allowlist, read from policy/egress/<jobkind>.txt (mounted
+# read-only). See "JOB-KIND SCOPING" below for what "<jobkind>" means in
+# practice today.
 #
 # Every request is logged (method, host, path, decision, reason) as one JSON
 # line to stdout (docker logs) and, best-effort, to a log file — this is the
@@ -89,10 +90,11 @@ FORBIDDEN_SUFFIXES = (
 # Instead the collision is removed upstream and made diagnosable here:
 #   * containers/Dockerfile.agent sets JULIA_PKG_SERVER, so resolution prefers
 #     the PkgServer (an allowlisted host) rather than upstream URLs;
-#   * scripts/warm-depot.sh pre-fetches artifacts ON THE HOST, which has
+#   * scripts/depot.sh pre-fetches artifacts ON THE HOST, which has
 #     unrestricted egress, so a job normally downloads nothing at all;
 #   * and when a fetch does slip through to a blocked host, the denial below is
-#     tagged distinctly instead of looking like a generic network failure.
+#     ANNOTATED (never reclassified — the path is attacker-controlled) so the
+#     operator is not left staring at a generic network failure.
 #
 # That last part matters more than it looks: an untagged block here presents to
 # the agent as "the network is down" and to the operator as a red job with no
@@ -204,9 +206,18 @@ class EgressAllowlist:
             # Same refusal, distinct reason: a Julia artifact that reached a
             # forbidden host means the warm depot is missing content, not that
             # someone is exfiltrating. Naming it turns an inscrutable red job
-            # into "run scripts/warm-depot.sh".
+            # into "run scripts/depot.sh".
+            # The path is ATTACKER-CONTROLLED, so this only ever ANNOTATES the
+            # reason — it never replaces it. Any request can put
+            # "/juliabinarywrappers/" in its path, and a denial that read purely
+            # as "re-warm the depot" would let a real exfil attempt relabel
+            # itself as routine maintenance in the one field the operator is
+            # told to act on. "forbidden-host" stays the leading token so
+            # anything grepping or alerting on it still fires.
             if _looks_like_julia_artifact(path):
-                return False, "forbidden-host-julia-artifact-rewarm-depot"
+                return False, ("forbidden-host (path resembles a julia "
+                               "artifact; if this job is legitimate, "
+                               "re-warm the depot)")
             return False, "forbidden-host"
         prefixes = rules.get(host)
         if prefixes is None:

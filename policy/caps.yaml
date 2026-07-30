@@ -37,7 +37,7 @@ per_repo_per_night: {prs_opened: 2}
 # `Pkg.precompile()`, run by harness/bin/run-job BEFORE the model starts. This
 # cost is large and highly variable: ~3 minutes cold for the smallest package in
 # the org and far more for the Turing-based ones, versus ~1 minute against the
-# warm shared depot (scripts/warm-depot.sh). A single combined budget meant a
+# warm shared depot (scripts/depot.sh). A single combined budget meant a
 # cold start silently consumed most of the actor's working time and then reported
 # itself as the model running out of road.
 #
@@ -48,7 +48,18 @@ per_repo_per_night: {prs_opened: 2}
 # Both are ceilings, not reservations: a warm job that instantiates in 40 seconds
 # simply finishes early. Raise `setup_minutes` for a repo whose closure genuinely
 # needs it rather than raising `model_minutes` to compensate.
-per_job: {comments: 5, api_writes: 50, setup_minutes: 30, model_minutes: 60}
+#
+# ENFORCED IN CODE, like every other cap here: bin/ea-spawn reads these, derives
+# the setup budget for building roles (actor/reviewer) from `setup_minutes`, and
+# CLAMPS any larger `--unit-timeout`/`--setup-timeout` a job script asks for. If
+# this file is missing or unparseable it falls back to 30/60 minutes.
+#
+# `model_minutes` must not sit BELOW the difficulty ramp's own ceiling
+# (implement.py EFFORT_TIMEOUT_CEILING_S = 7200s), or widening
+# implement_difficulty in policy/repos.yaml would silently have no effect on
+# timeouts — the clamp here would undo it. 120 makes this a real backstop rather
+# than a competing limit.
+per_job: {comments: 5, api_writes: 50, setup_minutes: 30, model_minutes: 120}
 
 # Per-job wall-clock ceilings for the WHOLE job (many work units), consumed by
 # bin/agentctl. Previously these lived only as a hard-coded case statement, so
@@ -59,6 +70,10 @@ per_job: {comments: 5, api_writes: 50, setup_minutes: 30, model_minutes: 60}
 # These must exceed the per-unit budgets above (a job runs several units) and are
 # what systemd's TimeoutStartSec backstops.
 job_timeouts_minutes:
+  # `depot` warms the shared Julia cache (scripts/depot.sh). Generous because a
+  # from-cold warm of every fleet package is genuinely long; it runs weekly,
+  # outside the nightly windows, and spawns no model call.
+  depot: 240
   sync: 20
   triage: 60
   mentions: 60

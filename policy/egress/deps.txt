@@ -33,5 +33,5 @@ pkg.julialang.org /
 # falls back to GitHub release assets for *_jll artifacts, which redirect to
 # objects.githubusercontent.com — blocked unconditionally by
 # containers/proxy-addon.py. containers/Dockerfile.agent pins JULIA_PKG_SERVER
-# and scripts/warm-depot.sh pre-fetches on the host so this path is not hit;
+# and scripts/depot.sh pre-fetches on the host so this path is not hit;
 # a denial tagged `forbidden-host-julia-artifact-rewarm-depot` means it was.

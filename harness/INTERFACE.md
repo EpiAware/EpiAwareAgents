@@ -64,6 +64,9 @@ auto-allow; unlisted tools auto-deny in `-p` mode, they never hang),
 strips the `$schema`/`$id` annotations the CLI cannot resolve, and passes the
 remainder INLINE to `--json-schema` — that flag takes a schema, not a path),
 `EA_FALLBACK_TIER` (tier resolved and passed to `--fallback-model`),
+`EA_SYSTEM_PROMPT_SUFFIX` (harness-authored addendum appended to the system
+prompt — set by `bin/run-job` to tell the model the environment failed to build;
+trusted job authorship, never GitHub-sourced text),
 `EA_MOCK_FIXTURES` / `EA_MOCK_FIXTURE` (mock adapter only, §5).
 
 ---
@@ -94,6 +97,8 @@ Callers (`agentctl`, `jobs/*/run.sh`, and on the host `bin/finish-job` /
     "output_tokens": 2104,
     "cache_read_tokens": 38000,
     "cache_creation_tokens": 40404,
+    "setup_status": "ok",
+    "setup_seconds": 16,
     "num_turns": 7,
     "duration_s": 96.4,
     "api_equiv_usd": 0.42,
@@ -139,7 +144,11 @@ Callers (`agentctl`, `jobs/*/run.sh`, and on the host `bin/finish-job` /
     `cache_creation_tokens` — token counts. Report cache creation as well as
     cache reads: writing a large pinned system prompt to cache dominates the
     token count of a short job, so omitting it under-reports badly.
-  - `num_turns`, `duration_s` — run size.
+  - `num_turns`, `duration_s` — run size. `duration_s` is the MODEL's time only.
+  - `setup_status` (`ok`|`failed`|`timeout`|`skipped`) and `setup_seconds` —
+    environment preparation, which `bin/run-job` performs under its own budget
+    before the model starts. Reported separately so a slow package build is
+    legible as a slow build rather than as a slow model.
   - `api_equiv_usd` — API-equivalent cost the backend reports (real spend in
     `api` mode; the CLI's equivalent estimate in `subscription` mode). Feeds the
     usage ledger and circuit breaker (DESIGN §7.4).

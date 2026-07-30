@@ -59,12 +59,21 @@ window plus a per-host random minute offset (§3 below) and MUST NOT be committe
 | `report` (weekly) | Mon 07:00 | `Mon *-*-* 07:00` | v2 | weekly rollup |
 | `budget` (weekly) | Mon 08:00 | `Mon *-*-* 08:00` | v2 | `--weekly-report` |
 | `deps` | weekly | `Mon *-*-* 04:00` | v2 | dep-bump / CompatHelper wrangling |
+| `depot` | Sun 02:00 | `Sun *-*-* 02:00` | v1 | no LLM; warms the shared Julia cache — **install this one first** |
+
+Install `depot` **before** any job that builds a package. Without a warm shared
+cache every container pays a full cold Julia precompile — measured 3m13s for the
+org's smallest package versus 16s warm, per container, every night — so the first
+nights are needlessly slow and `implement` may not finish inside its budget at
+all. It takes no model call and no GitHub token; run it once by hand first
+(`sudo systemctl start epiaware-agent@depot.service`, or `agentctl depot`) and
+check `scripts/doctor.sh --check depot` before enabling the rest.
 
 The `mentions` job needs two schedules (daytime `/15` + overnight hourly). Give
 each its own drop-in file under the same instance's `.timer.d/` directory —
 systemd unions multiple `OnCalendar=` lines.
 
-**Build phases:** the v1 rows (sync, triage, mentions, budget, report, doctor)
+**Build phases:** the v1 rows (depot, sync, triage, mentions, budget, report, doctor)
 are always active. The v2 rows (design, implement, unstick, escalate, deps, retro
 at their scheduled times) are now built and wired (DESIGN §9). Enable them by
 installing their jittered drop-ins (§3 below) when ready to activate.

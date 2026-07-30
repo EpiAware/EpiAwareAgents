@@ -117,25 +117,38 @@ READ_TOOLS=(
   "Bash(git log:*)" "Bash(git diff:*)" "Bash(git status:*)" "Bash(git show:*)"
 )
 
+# Local test/build runners, shared by `actor` and `reviewer`. One list so the
+# two roles cannot drift apart: an actor that cannot run what the reviewer runs
+# will hand over a change it never executed. Julia only — the org ships no R.
+TEST_TOOLS=(
+  "Bash(julia:*)"
+  "Bash(pytest:*)" "Bash(make test:*)" "Bash(make:*)"
+)
+
 case "$EA_ROLE" in
   reader)
     ALLOW_TOOLS=( "${READ_TOOLS[@]}" )
     ;;
   actor)
+    # The actor is REQUIRED to run the package suite (jobs/50-implement/
+    # actor-prompt.md step 4, jobs/45-deps/actor-prompt.md) and to report an
+    # honest test_status. It previously had no test-execution tools at all, so
+    # every such call was denied and `test_status` could only ever be "not_run"
+    # — after the container had already spent up to 30 minutes precompiling for
+    # it. Grant the same runners the reviewer gets; the write boundary is
+    # `Edit`/ `Write` plus the host-side push guard, not the absence of a test
+    # command.
     ALLOW_TOOLS=(
       "${READ_TOOLS[@]}"
       "Edit" "Write"
       "Bash(git add:*)" "Bash(git commit:*)" "Bash(git checkout:*)"
       "Bash(git switch:*)" "Bash(git restore:*)"
+      "${TEST_TOOLS[@]}"
     )
     ;;
   reviewer)
     # reader + local test execution (the repo's own runner). No write tools.
-    ALLOW_TOOLS=(
-      "${READ_TOOLS[@]}"
-      "Bash(julia:*)"
-      "Bash(pytest:*)" "Bash(make test:*)" "Bash(make:*)"
-    )
+    ALLOW_TOOLS=( "${READ_TOOLS[@]}" "${TEST_TOOLS[@]}" )
     ;;
   *) die "invalid EA_ROLE: $EA_ROLE" ;;
 esac
@@ -148,6 +161,14 @@ if [ -n "${EA_SYSTEM_PROMPT:-}" ]; then
   else
     SYSTEM_PROMPT="$EA_SYSTEM_PROMPT"
   fi
+fi
+# Harness-authored addendum (bin/run-job), e.g. "the environment failed to
+# build". This is OUR text, set by the entrypoint before any model runs — it is
+# trusted job authorship on the same footing as the prompt file, never
+# GitHub-sourced.
+if [ -n "${EA_SYSTEM_PROMPT_SUFFIX:-}" ]; then
+  SYSTEM_PROMPT="$SYSTEM_PROMPT
+$EA_SYSTEM_PROMPT_SUFFIX"
 fi
 
 # --- resolve the task record (untrusted data; fed on STDIN only) -----------
@@ -177,8 +198,8 @@ if [ -n "${EA_OUTPUT_SCHEMA:-}" ] && [ -r "${EA_OUTPUT_SCHEMA:-}" ]; then
   # is rejected with "not valid JSON: Unrecognized token '/'"). It is also
   # validated against the CLI's own bundled meta-schemas, which do not include a
   # resolver for the 2020-12 `$schema` URI — leaving `$schema` (or `$id`) in
-  # place fails with "no schema with key or ref …/2020-12/schema". So we read the
-  # file, strip those two annotation keys, and pass the compacted remainder.
+  # place fails with "no schema with key or ref …/2020-12/schema". So we read
+  # the file, strip those two annotation keys, and pass the compacted remainder.
   #
   # Both mistakes are INVISIBLE to harness/adapters/mock (which reads the schema
   # file itself), so they only ever surface on a real model call — which is why
@@ -265,6 +286,12 @@ def load_json(path):
 
 wrapper = load_json(out_path)
 
+# Environment-preparation outcome, written by bin/run-job before the model ran.
+# Carried in `usage` so a three-minute cold build is visible on the report as
+# setup time instead of disappearing into the model's duration (or, worse, being
+# read as the model being slow).
+setup = load_json(os.path.join(os.path.dirname(result_path), ".ea-setup.json"))
+
 # changed_files: authoritative, from git
 changed = []
 try:
@@ -279,8 +306,17 @@ usage = {
     "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
     "cache_creation_tokens": 0,
     "num_turns": 0, "duration_s": 0.0, "api_equiv_usd": 0.0,
+    "setup_status": "skipped", "setup_seconds": 0,
     "is_error": False, "session_id": "",
 }
+if isinstance(setup, dict):
+    status = setup.get("status")
+    if status in ("ok", "failed", "timeout", "skipped"):
+        usage["setup_status"] = status
+    try:
+        usage["setup_seconds"] = int(setup.get("seconds", 0) or 0)
+    except (TypeError, ValueError):
+        pass
 result_text = ""
 is_error = False
 if isinstance(wrapper, dict):
@@ -400,8 +436,9 @@ rm -f -- "$CHANGED" 2>/dev/null || true
 # surface backend stderr for the host transcript, but never to the result file.
 # The prefix contains '/' and '[', so it is neither a safe sed replacement nor a
 # safe sed regex — an earlier `sed 's/^/adapter/claude-code…/'` failed on every
-# invocation ("unknown option to `s'") and silently discarded the ONLY diagnostic
-# a red job leaves behind. Use a plain read loop; no expression parsing at all.
+# invocation ("unknown option to `s'") and silently discarded the ONLY
+# diagnostic a red job leaves behind. Use a plain read loop; no expression
+# parsing at all.
 if [ -s "$ERR" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     printf 'adapter/claude-code[stderr]: %s\n' "$line" >&2

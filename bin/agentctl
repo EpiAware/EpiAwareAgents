@@ -49,10 +49,11 @@ export EA_ROOT EA_STATE EA_LOCKS EA_BIN REPO_ROOT
 # Policy-driven so the night can be retuned without editing code — the original
 # hard-coded table could not express "this repo's build is slow tonight" at all,
 # and Julia precompilation makes job duration genuinely variable. The built-in
-# values remain as a FAIL-SAFE: a missing, malformed or absurd policy value falls
-# back to them rather than leaving a job unbounded.
+# values remain as a FAIL-SAFE: a missing, malformed or absurd policy value
+# falls back to them rather than leaving a job unbounded.
 builtin_timeout_for() {
   case "$1" in
+    depot)     echo 14400 ;;
     sync)      echo 1200 ;;
     triage)    echo 3600 ;;
     mentions)  echo 3600 ;;
@@ -72,7 +73,12 @@ builtin_timeout_for() {
 # Hard sanity bounds. A policy typo must never park a job for a day or reduce it
 # to nothing; outside these we use the built-in value and say so.
 TIMEOUT_MIN_S=60
-TIMEOUT_MAX_S=43200          # 12h
+# Sanity ceiling. Kept close to the largest value policy actually uses (`depot`,
+# 4h) rather than generously above everything: this is also what
+# deploy/epiaware-agent@.service's TimeoutStartSec must exceed, and a loose
+# value there means a wedged agentctl (hung `docker wait`, stuck flock) sits
+# until well into the next night with Restart=no.
+TIMEOUT_MAX_S=18000         # 5h
 
 policy_timeout_for() {
   local job="$1" caps="$REPO_ROOT/policy/caps.yaml"

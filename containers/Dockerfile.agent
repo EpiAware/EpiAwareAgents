@@ -26,7 +26,7 @@
 #    the host's shared package cache at /opt/julia-depot-shared and sets
 #    JULIA_DEPOT_PATH to "<per-job writable>:<that>", so downloads and precompile
 #    caches are reused. This is why JULIA_VERSION here must match the Julia that
-#    warmed that depot (scripts/warm-depot.sh): precompile caches are keyed by
+#    warmed that depot (scripts/depot.sh): precompile caches are keyed by
 #    Julia version, so a mismatch silently reverts to full cold builds.
 #
 # ---------------------------------------------------------------------------
@@ -60,7 +60,7 @@ FROM debian:bookworm-slim
 #
 # JULIA_VERSION tracks the LATEST STABLE release, and must match the Julia that
 # built the shared depot on the host (deploy/host.env.example EA_JULIA_DEPOT /
-# scripts/warm-depot.sh). Julia's precompile cache is keyed by version, so an
+# scripts/depot.sh). Julia's precompile cache is keyed by version, so an
 # image on a different minor gets ZERO precompile reuse from the shared depot —
 # it still works, it is just slow again, which is the whole problem this pin
 # exists to avoid. `scripts/doctor.sh --check depot` compares the two.
@@ -78,7 +78,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LC_ALL=C.UTF-8 \
     # Depot layout: bin/ea-spawn sets the real JULIA_DEPOT_PATH per job as
     # "<per-job writable>:<shared read-only>" so packages and precompile caches
-    # are REUSED across containers (DESIGN §4.3, scripts/warm-depot.sh). The
+    # are REUSED across containers (DESIGN §4.3, scripts/depot.sh). The
     # single-entry default below is the standalone fallback when no shared depot
     # is mounted; it works, but pays a full cold precompile every job.
     JULIA_DEPOT_PATH=/workspace/.julia \
@@ -88,8 +88,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     # UNCONDITIONALLY as an exfil channel (policy/egress/README.md). Without this
     # the block turns into "Julia randomly cannot install things" (§4.4).
     JULIA_PKG_SERVER=https://pkg.julialang.org \
-    # Never let a job mutate a shared Manifest as a side effect of resolving.
-    JULIA_PKG_PRESERVE_TIERED_INSTALLED=true \
     HOME=/home/agent \
     # $HOME is on the READ-ONLY rootfs (ea-spawn runs --read-only and mounts
     # nothing at /home/agent), so every tool that wants to write config must be

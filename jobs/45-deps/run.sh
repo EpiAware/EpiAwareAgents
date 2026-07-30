@@ -28,11 +28,6 @@
 # repo, single-repo, 1h, and never touch argv.
 set -euo pipefail
 
-# Environment-preparation budget, separate from the model wall clock:
-# harness/bin/run-job instantiates + precompiles the package BEFORE the model
-# starts, so a cold Julia build can no longer eat the actor's working time and
-# then present as the model running out of road (policy/caps.yaml per_job).
-SETUP_TIMEOUT="${EA_SETUP_TIMEOUT:-1800}"
 
 HERE="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
 # shellcheck source=/dev/null
@@ -116,8 +111,7 @@ while IFS=$'\t' read -r repo _tier _poll; do
       aws="$(EA_GH_TOKEN="$tok" ea-spawn --job-id "$job_id-a" --job-kind deps \
               --repo "$repo" --ref "$base" --tier mid --role actor --effort medium \
               --task-file "$actortask" --max-turns "$ACTOR_MAX_TURNS" \
-              --unit-timeout "$ACTOR_TIMEOUT" \
-              --setup-timeout "$SETUP_TIMEOUT")"
+              --unit-timeout "$ACTOR_TIMEOUT")"
       arc=$?
       set -e
       if [ "$arc" -ne 0 ] || [ -z "${aws:-}" ]; then

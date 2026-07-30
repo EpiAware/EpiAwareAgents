@@ -505,7 +505,7 @@ def _selftest() -> None:
         "repos:\n"
         "  - name: EpiAware/CensoredDistributions.jl\n"
         "    poll_mentions: true\n"
-        "  - name: EpiAware/CensoredDistributions.jl\n"
+        "  - name: EpiAware/ScoringRules.jl\n"
         "allowlist:\n"
         "  - { id: 12345, login: seabbs }\n"
         "  - 67890\n"
@@ -515,7 +515,7 @@ def _selftest() -> None:
     )
     assert doc["org"] == "EpiAware"
     assert doc["repos"][0] == {"name": "EpiAware/CensoredDistributions.jl", "poll_mentions": True}
-    assert doc["repos"][1] == {"name": "EpiAware/CensoredDistributions.jl"}
+    assert doc["repos"][1] == {"name": "EpiAware/ScoringRules.jl"}
     assert doc["allowlist"][0] == {"id": 12345, "login": "seabbs"}
     assert doc["allowlist"][1] == 67890
     assert doc["denylist"] == [11111]

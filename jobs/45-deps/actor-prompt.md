@@ -46,9 +46,11 @@ package manager and test runner, local `git status`/`diff`). Every GitHub
 ## What to do
 
 1. Run the update mechanism for `task.lang`, touching only `declared_files`.
-2. **Run the package's own test suite** locally (e.g.
-   `julia --project -e 'using Pkg; Pkg.test()'`,
-   `Rscript -e 'devtools::test()'`). Record the exact command and outcome.
+2. **Run the package's own test suite** locally — usually
+   `julia --project -e 'using Pkg; Pkg.test()'`. Record the exact command and
+   outcome. Expect a rebuild here even though the environment was prepared before
+   this session: bumping versions is the one job that deliberately moves the
+   resolved set away from what the shared package cache holds.
 3. Leave the edits in the working tree — do **not** `git commit` or `git push`.
    The host reads the authoritative changed-file list from git status.
 

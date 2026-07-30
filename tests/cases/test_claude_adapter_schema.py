@@ -61,7 +61,8 @@ class AdapterArgvCase(TempDirCase):
     """Run the real adapter with a fake `claude` first on PATH."""
 
     def _run_adapter(self, *, schema=None, result=None, stderr=None,
-                     role="reader", tier="mid"):
+                     role="reader", tier="mid", setup=None, suffix=None,
+                     system_prompt=None):
         root = self.ea_root()
         workdir = os.path.join(root, "workspace")
         bindir = os.path.join(root, "bin")
@@ -73,6 +74,10 @@ class AdapterArgvCase(TempDirCase):
         with open(fake, "w") as fh:
             fh.write(FAKE_CLAUDE)
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IXUSR | stat.S_IXGRP)
+
+        if setup is not None:
+            with open(os.path.join(workdir, ".ea-setup.json"), "w") as fh:
+                json.dump(setup, fh)
 
         task_file = os.path.join(root, "task.json")
         with open(task_file, "w") as fh:
@@ -88,6 +93,10 @@ class AdapterArgvCase(TempDirCase):
             "EA_TASK_FILE": task_file,
             "FAKE_CLAUDE_ARGV": argv_dump,
         }
+        if suffix is not None:
+            env["EA_SYSTEM_PROMPT_SUFFIX"] = suffix
+        if system_prompt is not None:
+            env["EA_SYSTEM_PROMPT"] = system_prompt
         if schema is not None:
             schema_path = os.path.join(root, "schema.json")
             with open(schema_path, "w") as fh:
@@ -208,6 +217,35 @@ class TestResultTranslation(AdapterArgvCase):
         self.assertEqual(result["usage"]["cache_creation_tokens"], 40404)
         self.assertEqual(result["usage"]["cache_read_tokens"], 11)
 
+    def test_harness_authored_suffix_reaches_the_model(self):
+        """bin/run-job uses this to tell the model the environment failed to
+        build; without it the actor is told to run tests, finds them broken, and
+        burns turns guessing whose fault it is."""
+        _, argv, _, _ = self._run_adapter(
+            system_prompt="BASE PROMPT", suffix="ENVIRONMENT NOTICE HERE")
+        sent = self._flag_value(argv, "--append-system-prompt")
+        self.assertIn("BASE PROMPT", sent)
+        self.assertIn("ENVIRONMENT NOTICE HERE", sent)
+
+    def test_setup_outcome_is_carried_into_usage(self):
+        """Environment-preparation time must be reportable SEPARATELY, or a
+        three-minute cold build reads as a slow model."""
+        _, _, result, _ = self._run_adapter(
+            setup={"status": "timeout", "seconds": 1800})
+        self.assertEqual(result["usage"]["setup_status"], "timeout")
+        self.assertEqual(result["usage"]["setup_seconds"], 1800)
+
+    def test_missing_setup_file_defaults_to_skipped(self):
+        _, _, result, _ = self._run_adapter()
+        self.assertEqual(result["usage"]["setup_status"], "skipped")
+        self.assertEqual(result["usage"]["setup_seconds"], 0)
+
+    def test_a_bogus_setup_status_is_ignored_not_propagated(self):
+        _, _, result, _ = self._run_adapter(
+            setup={"status": "../../etc/passwd", "seconds": "lots"})
+        self.assertEqual(result["usage"]["setup_status"], "skipped")
+        self.assertEqual(result["usage"]["setup_seconds"], 0)
+
     def test_backend_stderr_is_relayed_not_swallowed(self):
         """An unescaped sed expression used to discard this entirely, which is
         how a hard CLI failure presented as 'no parseable result' and nothing
@@ -215,6 +253,69 @@ class TestResultTranslation(AdapterArgvCase):
         proc, _, _, _ = self._run_adapter(stderr="Error: something specific\n")
         self.assertIn("something specific", proc.stderr)
         self.assertNotIn("unknown option to", proc.stderr)
+
+
+class TestRoleToolProfiles(AdapterArgvCase):
+    """A role's tool profile must permit what its prompt instructs it to do.
+
+    The implement/deps actor prompts require running the package test suite and
+    reporting an honest test_status, but the actor profile granted no test runner
+    at all — so every such call was denied, after the container had already spent
+    up to 30 minutes precompiling for it. Nothing caught that, because prompts and
+    tool profiles live in different files and neither referenced the other.
+    """
+
+    def _allowed(self, role):
+        _, argv, _, _ = self._run_adapter(role=role)
+        return self._flag_value(argv, "--allowed-tools").split(",")
+
+    def test_actor_can_run_the_test_suite_it_is_told_to_run(self):
+        allowed = self._allowed("actor")
+        self.assertIn("Bash(julia:*)", allowed,
+                      "the actor prompt requires running the Julia suite")
+
+    def test_reviewer_and_actor_share_the_same_runners(self):
+        """An actor that cannot run what the reviewer runs hands over a change it
+        never executed, and the reviewer then rejects it."""
+        actor = {a for a in self._allowed("actor") if a.startswith("Bash(julia")
+                 or a.startswith("Bash(make") or a.startswith("Bash(pytest")}
+        reviewer = {a for a in self._allowed("reviewer")
+                    if a.startswith("Bash(julia") or a.startswith("Bash(make")
+                    or a.startswith("Bash(pytest")}
+        self.assertEqual(actor, reviewer)
+
+    def test_reader_gets_no_runner_and_no_write_tools(self):
+        allowed = self._allowed("reader")
+        for forbidden in ("Edit", "Write", "Bash(julia:*)"):
+            self.assertNotIn(forbidden, allowed,
+                             "reader holds no write credential and builds nothing")
+
+    def test_no_role_gets_an_r_runner(self):
+        """R was removed from the image; a granted-but-absent tool is a trap."""
+        for role in ("reader", "actor", "reviewer"):
+            for a in self._allowed(role):
+                self.assertNotIn("Rscript", a)
+                self.assertNotIn("R CMD", a)
+
+    def test_merge_and_destructive_verbs_are_denied_for_every_role(self):
+        for role in ("reader", "actor", "reviewer"):
+            _, argv, _, _ = self._run_adapter(role=role)
+            denied = self._flag_value(argv, "--disallowed-tools")
+            self.assertIn("Bash(gh pr merge:*)", denied)
+            self.assertIn("mcp__github__merge_pull_request", denied)
+
+
+class TestPromptsMatchToolProfiles(unittest.TestCase):
+    def test_no_prompt_instructs_a_tool_the_org_no_longer_has(self):
+        """The R removal missed both actor prompts, which kept telling the agent
+        to run `Rscript -e devtools::test()` in an image with no R."""
+        import glob
+        for path in glob.glob(os.path.join(REPO_ROOT, "jobs", "*", "*prompt.md")):
+            with open(path) as fh:
+                body = fh.read()
+            self.assertNotIn("Rscript", body, path)
+            self.assertNotIn("devtools::", body, path)
+            self.assertNotIn("R CMD check", body, path)
 
 
 if __name__ == "__main__":

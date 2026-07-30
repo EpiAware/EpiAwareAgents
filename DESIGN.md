@@ -28,7 +28,7 @@
 > 4. **§7.2's fixed per-job wall-clock budgets do not survive contact with
 >    Julia.** A cold Julia depot costs ~3 minutes for the org's *smallest*
 >    package. Environment setup is now budgeted separately from model time — see
->    `policy/caps.yaml` and `scripts/warm-depot.sh`.
+>    `policy/caps.yaml` and `scripts/depot.sh`.
 > 5. **§4.4's unconditional block on `objects.githubusercontent.com` collides
 >    with Julia artifact fetches.** The block stays; the collision is removed by
 >    pinning `JULIA_PKG_SERVER` and pre-warming artifacts on the host.

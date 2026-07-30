@@ -51,24 +51,25 @@ done
 [ -n "$prompt" ] || die "no prompt file for role '$ROLE' in $JOBDIR"
 export EA_SYSTEM_PROMPT="$prompt"
 
-# Structured-output schema, if the job defines one → adapter passes --json-schema
-# and (blocker 3) persists the validated record to .ea-output.json.
+# Structured-output schema, if the job defines one → adapter passes
+# --json-schema and (blocker 3) persists the validated record to
+# .ea-output.json.
 if [ -r "$JOBDIR/schema.json" ]; then
   export EA_OUTPUT_SCHEMA="$JOBDIR/schema.json"
 fi
 
 # --- prepare the build environment BEFORE the model clock starts ------------
-# Why this exists: `EA_TIMEOUT_S` is the budget for the MODEL's work, but a Julia
-# package must be instantiated and precompiled before any test can run, and that
-# cost is both large and highly variable (measured: ~3 minutes cold for the
-# smallest package in the org, far more for the Turing-based ones; ~50 seconds
-# with a warm shared depot). Charging it to the model's budget meant an unlucky
-# cold start silently ate most of the time the actor had to do its actual job,
-# and presented as "the agent ran out of turns" rather than "the environment took
-# too long".
+# Why this exists: `EA_TIMEOUT_S` is the budget for the MODEL's work, but a
+# Julia package must be instantiated and precompiled before any test can run,
+# and that cost is both large and highly variable (measured: ~3 minutes cold for
+# the smallest package in the org, far more for the Turing-based ones; ~16
+# seconds with a warm shared depot). Charging it to the model's budget meant an
+# unlucky cold start silently ate most of the time the actor had to do its
+# actual job, and presented as "the agent ran out of turns" rather than "the
+# environment took too long".
 #
-# So setup runs here, first, under its OWN budget (`EA_SETUP_TIMEOUT_S`), and the
-# model timeout starts clean afterwards. Setup failure is NOT job failure: a
+# So setup runs here, first, under its OWN budget (`EA_SETUP_TIMEOUT_S`), and
+# the model timeout starts clean afterwards. Setup failure is NOT job failure: a
 # package that cannot resolve is reported and the model still runs (it can read
 # code and reason, it just cannot run tests), because a red job with no diff is
 # less useful than a job that says exactly what was unavailable.
@@ -78,14 +79,33 @@ prepare_julia_env() {
   [ -r "$EA_WORKDIR/Project.toml" ] || return 0
   command -v julia >/dev/null 2>&1 || return 0
 
-  local budget="${EA_SETUP_TIMEOUT_S:-1800}"
+  # No default here on purpose: bin/ea-spawn derives the budget from the role
+  # and always writes EA_SETUP_TIMEOUT_S, because it is also what sizes the
+  # outer watchdog. A second default in this file is precisely how the two came
+  # to disagree (setup ran for 1800s under a watchdog that allowed 90s).
+  local budget="${EA_SETUP_TIMEOUT_S:-0}"
+  if [ "$budget" -le 0 ]; then
+    export EA_SETUP_STATUS=skipped EA_SETUP_SECONDS=0
+    return 0
+  fi
   local started ended elapsed rc=0
   started="$(date +%s)"
   printf 'run-job: preparing Julia environment (budget %ss, depot %s)\n' \
     "$budget" "${JULIA_DEPOT_PATH:-<default>}" >&2
 
+  # SCRUB CREDENTIALS FOR THIS STEP. `Pkg.instantiate()`/`Pkg.precompile()`
+  # execute third-party code: every `deps/build.jl` and every package's
+  # precompile block in the resolved closure (~135 packages for the smallest
+  # repo here). That is ordinary supply-chain exposure we accept in order to run
+  # tests at all, but there is no reason for it to happen with a live GitHub
+  # token in the environment. .claude/settings.json masks GH_TOKEN for the
+  # MODEL's own Bash calls; this step runs before the CLI starts, so that
+  # masking does not apply and we must do it ourselves. Nothing in setup needs
+  # either credential: packages come from the PkgServer, and the checkout is
+  # already on disk.
   set +e
-  timeout --signal=INT --kill-after=60 "${budget}s" \
+  env -u GH_TOKEN -u ANTHROPIC_API_KEY -u GITHUB_TOKEN \
+    timeout --signal=INT --kill-after=60 "${budget}s" \
     julia --project="$EA_WORKDIR" -e '
       using Pkg
       Pkg.instantiate()
@@ -102,8 +122,9 @@ prepare_julia_env() {
     printf 'run-job: Julia environment ready in %ss\n' "$elapsed" >&2
   elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] || [ "$rc" -eq 130 ]; then
     export EA_SETUP_STATUS=timeout
-    printf 'run-job: Julia setup hit its %ss budget after %ss — continuing without a built environment (tests will not run)\n' \
+    printf 'run-job: Julia setup hit its %ss budget after %ss — continuing\n' \
       "$budget" "$elapsed" >&2
+    printf 'run-job: no built environment; tests will not run\n' >&2
   else
     export EA_SETUP_STATUS=failed
     printf 'run-job: Julia setup failed (exit %s) after %ss — continuing; tests will not run\n' \
@@ -117,6 +138,30 @@ case "$ROLE" in
   *)              export EA_SETUP_STATUS=skipped EA_SETUP_SECONDS=0 ;;
 esac
 
+# Tell the MODEL when the environment is not usable. Without this the actor is
+# instructed to run the suite, finds it broken, and has to guess whether that is
+# its own fault — so it retries, burns turns, and reports a confusing failure.
+# One sentence of trusted job authorship (never untrusted text) removes all of
+# that. The status is also written where the host can read it after the run, so
+# setup time is visible on the report instead of vanishing into the model's
+# duration.
+if [ "${EA_SETUP_STATUS:-skipped}" = "timeout" ] \
+   || [ "${EA_SETUP_STATUS:-skipped}" = "failed" ]; then
+  export EA_SYSTEM_PROMPT_SUFFIX="
+## Environment notice (from the harness, not from any user)
+
+The package environment could NOT be built for this run (setup ${EA_SETUP_STATUS}
+after ${EA_SETUP_SECONDS}s). Do not try to fix, re-instantiate, or work around
+the build — it will not succeed inside this container and retrying only wastes
+your turns. Read code and reason normally, make the change only if the design is
+unambiguous without running anything, set any test status to \"not_run\", and say
+plainly in your summary that the environment was unavailable."
+fi
+printf '{"status":"%s","seconds":%s}\n' \
+  "${EA_SETUP_STATUS:-skipped}" "${EA_SETUP_SECONDS:-0}" \
+  > "$EA_WORKDIR/.ea-setup.json" 2>/dev/null || true
+
 # Hand off. harness/run validates EA_HARNESS/EA_TIER/EA_ROLE and execs the
-# adapter, which owns the exit code (0 ok / 10 task-fail / 20 harness / 30 timeout).
+# adapter, which owns the exit code (0 ok / 10 task-fail / 20 harness / 30
+# timeout).
 exec "$HARNESS_ROOT/harness/run"

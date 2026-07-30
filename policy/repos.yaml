@@ -106,7 +106,7 @@ repos:
     tier: write
     notes: >
       Censored event tools for Distributions.jl. Warm depot target
-      (scripts/warm-depot.sh); ~135 deps, the cheapest package to build.
+      (scripts/depot.sh); ~135 deps, the cheapest package to build.
 
   - name: EpiAware/ComposedDistributions.jl
     tier: write

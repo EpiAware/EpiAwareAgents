@@ -72,6 +72,42 @@ FORBIDDEN_SUFFIXES = (
     "github.io",  # the bare apex (rare, but a suffix check alone misses it)
 )
 
+# ---------------------------------------------------------------------------
+# Julia artifact fetches vs the forbidden-host block (the one real functional
+# collision in this policy).
+#
+# Julia resolves binary artifacts (`*_jll` packages) through the PkgServer, but
+# falls back to the ORIGINAL upstream URL when the PkgServer does not have them.
+# For JuliaBinaryWrappers that URL is a GitHub release asset, which redirects to
+# objects.githubusercontent.com — a host blocked UNCONDITIONALLY above as the
+# exfil channel redteam M3 describes.
+#
+# The block stays. It is the load-bearing v3 control, and path-scoping it is not
+# possible: release-asset paths are opaque ids, so "allow only Julia artifacts"
+# is not expressible and would reopen the channel wholesale.
+#
+# Instead the collision is removed upstream and made diagnosable here:
+#   * containers/Dockerfile.agent sets JULIA_PKG_SERVER, so resolution prefers
+#     the PkgServer (an allowlisted host) rather than upstream URLs;
+#   * scripts/warm-depot.sh pre-fetches artifacts ON THE HOST, which has
+#     unrestricted egress, so a job normally downloads nothing at all;
+#   * and when a fetch does slip through to a blocked host, the denial below is
+#     tagged distinctly instead of looking like a generic network failure.
+#
+# That last part matters more than it looks: an untagged block here presents to
+# the agent as "the network is down" and to the operator as a red job with no
+# cause, which is exactly the shape of failure that burns a night. A tagged
+# denial names the fix (re-warm the depot).
+JULIA_ARTIFACT_HINTS = (
+    "/juliabinarywrappers/",
+    "_jll.jl/releases/download/",
+)
+
+
+def _looks_like_julia_artifact(path: str) -> bool:
+    p = path.lower()
+    return any(h in p for h in JULIA_ARTIFACT_HINTS)
+
 ALLOWLIST_DIR = Path(os.environ.get("EA_EGRESS_ALLOWLIST_DIR", "/etc/epiaware-egress/egress"))
 LOG_FILE = os.environ.get("EA_EGRESS_LOG_FILE", "/var/log/epiaware-egress/access.jsonl")
 JOB_KIND_HEADER = "X-EA-Job-Kind"
@@ -165,6 +201,12 @@ class EgressAllowlist:
 
     def _decide(self, host: str, path: str, rules: AllowMap) -> Tuple[bool, str]:
         if _is_forbidden(host):
+            # Same refusal, distinct reason: a Julia artifact that reached a
+            # forbidden host means the warm depot is missing content, not that
+            # someone is exfiltrating. Naming it turns an inscrutable red job
+            # into "run scripts/warm-depot.sh".
+            if _looks_like_julia_artifact(path):
+                return False, "forbidden-host-julia-artifact-rewarm-depot"
             return False, "forbidden-host"
         prefixes = rules.get(host)
         if prefixes is None:

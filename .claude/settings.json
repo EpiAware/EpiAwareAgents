@@ -47,9 +47,7 @@
         "api.github.com",
         "github.com",
         "codeload.github.com",
-        "pkg.julialang.org",
-        "cran.r-project.org",
-        "cloud.r-project.org"
+        "pkg.julialang.org"
       ]
     },
     "filesystem": {

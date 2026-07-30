@@ -67,11 +67,11 @@ class TestReportPipeline(testutil.TempDirCase):
     def test_a_realistic_night_produces_a_schema_valid_daily_record(self):
         self.log_event("job_started", "job=triage", "run_id=r1")
         self.log_event("job_finished", "job=triage", "run_id=r1")
-        self.log_event("issue_triaged", "repo=EpiAware/EpiNow2", "number=811")
-        self.log_event("label_applied", "repo=EpiAware/EpiNow2", "number=811",
+        self.log_event("issue_triaged", "repo=EpiAware/CensoredDistributions.jl", "number=811")
+        self.log_event("label_applied", "repo=EpiAware/CensoredDistributions.jl", "number=811",
                        "label=difficulty:easy")
-        self.log_event("pr_ready", "repo=EpiAware/EpiNow2", "number=42",
-                       "url=https://github.com/EpiAware/EpiNow2/pull/42",
+        self.log_event("pr_ready", "repo=EpiAware/CensoredDistributions.jl", "number=42",
+                       "url=https://github.com/EpiAware/CensoredDistributions.jl/pull/42",
                        "summary=Fix the smoothing window")
         self.log_event("usage_sample", "tier=mid", "api_equiv_usd=1.23", "run_id=r1")
 
@@ -134,7 +134,7 @@ class TestReportPipeline(testutil.TempDirCase):
         record.pop("_needs_you", None)
         record["narrative"] = {"headline": "x", "bullets": []}
         record["fallback_narrative"] = False
-        record["actions"] = [{"type": "pr_ready", "repo": "EpiAware/EpiNow2",
+        record["actions"] = [{"type": "pr_ready", "repo": "EpiAware/CensoredDistributions.jl",
                               "number": 1, "url": "https://evil.example/pwned",
                               "summary": "x"}]
 

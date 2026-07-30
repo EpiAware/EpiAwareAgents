@@ -4,6 +4,41 @@
 
 ---
 
+> ## ERRATA — read before trusting any repo or language reference below
+>
+> This document was written against an inaccurate picture of the EpiAware org and
+> has **not** been rewritten (it is the design record; the corrections landed in
+> the code and policy instead). Where the body and this box disagree, this box is
+> right. Verified against the live org on 2026-07-30.
+>
+> 1. **The four repos this document names do not exist.** There is no
+>    `EpiAware.jl`, `EpiNow2`, `epinowcast`, or `primarycensored` in the org, and
+>    no `epiaware-templates` or `epiaware-tooling`. The real fleet is eleven
+>    small Julia packages (`CensoredDistributions.jl`,
+>    `ComposedDistributions.jl`, `ComposableTuringIDModels.jl`, …) plus docs
+>    repos. `policy/repos.yaml` is the authority; `tests/cases/test_repos_policy.py`
+>    enforces it.
+> 2. **There is no R in the org.** Every reference to R packages, `R CMD check`,
+>    CRAN mirrors, roxygen2 or testthat describes work the fleet will never do.
+>    The R toolchain, R rules file, CRAN egress hosts and the EpiNow2 release
+>    skill have all been removed.
+> 3. **No repo has a CODEOWNERS file except `EpiAwareAgents` itself.** So the
+>    `authz: codeowners` posture §5.4 assumes is unavailable: mention authority
+>    comes from `policy/authorized-users.yaml` alone.
+> 4. **§7.2's fixed per-job wall-clock budgets do not survive contact with
+>    Julia.** A cold Julia depot costs ~3 minutes for the org's *smallest*
+>    package. Environment setup is now budgeted separately from model time — see
+>    `policy/caps.yaml` and `scripts/warm-depot.sh`.
+> 5. **§4.4's unconditional block on `objects.githubusercontent.com` collides
+>    with Julia artifact fetches.** The block stays; the collision is removed by
+>    pinning `JULIA_PKG_SERVER` and pre-warming artifacts on the host.
+>
+> Also unmodelled by this document: every fleet package already runs its own
+> `claude.yml` / `claude-code-review.yml` Actions and is template-synced, so the
+> fleet is the *third* automated writer in those repos.
+
+---
+
 ## 1. Executive summary
 
 EpiAwareAgents is a single public repo (`EpiAware/EpiAwareAgents`) that defines an agent fleet running on a schedule on Sam Abbott's 16-core desktop, doing routine EpiAware-org maintenance under a dedicated GitHub App identity. It is designed to be **operated by one busy academic**, to **fail visibly rather than silently**, and to keep its **security guarantees true even when every prompt injection succeeds**. The load-bearing decisions:

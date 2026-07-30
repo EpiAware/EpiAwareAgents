@@ -32,7 +32,7 @@ def real_caps():
 class TestGhWriteDenyAndCaps(testutil.TempDirCase):
     def gh_write(self, verb, payload, extra_args=None, env=None):
         argv = [sys.executable, GH_WRITE, verb, "--stdin-json",
-                "--repo", "EpiAware/EpiNow2", "--job-id", "gw-test"]
+                "--repo", "EpiAware/CensoredDistributions.jl", "--job-id", "gw-test"]
         argv += extra_args or []
         return testutil.run(argv, env=env or testutil.gh_write_env(self.ea_root()),
                             input_text=json.dumps(payload))

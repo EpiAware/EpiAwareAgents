@@ -494,7 +494,7 @@ def _selftest() -> None:
     assert s2 == ["b", "c", "a"]
 
     # --- org URL ------------------------------------------------------------
-    assert is_org_url("https://github.com/EpiAware/EpiNow2/issues/1", "EpiAware")
+    assert is_org_url("https://github.com/EpiAware/CensoredDistributions.jl/issues/1", "EpiAware")
     assert not is_org_url("https://evil.example/EpiAware/x/1", "EpiAware")
     assert not is_org_url("https://github.com/Other/x/1", "EpiAware")
 
@@ -503,9 +503,9 @@ def _selftest() -> None:
         "org: EpiAware\n"
         "handle: epiaware-agent\n"
         "repos:\n"
-        "  - name: EpiAware/EpiNow2\n"
+        "  - name: EpiAware/CensoredDistributions.jl\n"
         "    poll_mentions: true\n"
-        "  - name: EpiAware/EpiAware.jl\n"
+        "  - name: EpiAware/CensoredDistributions.jl\n"
         "allowlist:\n"
         "  - { id: 12345, login: seabbs }\n"
         "  - 67890\n"
@@ -514,8 +514,8 @@ def _selftest() -> None:
         "teams: [EpiAware/maintainers, EpiAware/core]\n"
     )
     assert doc["org"] == "EpiAware"
-    assert doc["repos"][0] == {"name": "EpiAware/EpiNow2", "poll_mentions": True}
-    assert doc["repos"][1] == {"name": "EpiAware/EpiAware.jl"}
+    assert doc["repos"][0] == {"name": "EpiAware/CensoredDistributions.jl", "poll_mentions": True}
+    assert doc["repos"][1] == {"name": "EpiAware/CensoredDistributions.jl"}
     assert doc["allowlist"][0] == {"id": 12345, "login": "seabbs"}
     assert doc["allowlist"][1] == 67890
     assert doc["denylist"] == [11111]

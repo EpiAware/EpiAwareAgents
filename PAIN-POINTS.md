@@ -2,6 +2,17 @@
 
 Each entry: **why it bites**, **mitigation in the design**, **residual risk / decision for the org lead**. Severity is operational impact if unmitigated. Rejected critique points are in §R with reasoning.
 
+> **ERRATA:** this register shares DESIGN.md's inaccurate picture of the org —
+> see the errata box at the top of `DESIGN.md`. In short: the four repos named
+> throughout (`EpiAware.jl`, `EpiNow2`, `epinowcast`, `primarycensored`) do not
+> exist, there is no R in the org, and no repo but `EpiAwareAgents` has a
+> CODEOWNERS file. P14's "CODEOWNERS-or-allowlist coverage" precondition is
+> therefore met by the allowlist alone, and P21's difficulty-label reconciliation
+> has nothing to reconcile. Two pain points this register does not contain, both
+> found by actually running the thing: a cold Julia depot costs ~3 minutes per
+> container for the smallest package in the org, and the mock adapter cannot see
+> any fault in how the real CLI is invoked — three shipped in that seam at once.
+
 ---
 
 ## SEV-1 — Existential / must-not-ship-without

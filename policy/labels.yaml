@@ -86,15 +86,14 @@ human_facing:
 # ---------------------------------------------------------------------------
 # Per-repo overrides (DESIGN §5.2). Only human-facing labels may be overridden;
 # ea:* is fixed org-wide. Use this where a repo already ships a conflicting
-# convention — e.g. EpiNow2's own difficulty scheme (PAIN-POINTS P21). An
-# override with `skip: true` means "this repo owns this label; do not create,
-# do not touch". A `map:` remaps a canonical name onto the repo's native label.
-overrides:
-  EpiAware/EpiNow2:
-    # EpiNow2 has its own difficulty taxonomy; do not create or recolour ours.
-    - name: "difficulty:easy"
-      skip: true
-    - name: "difficulty:medium"
-      skip: true
-    - name: "difficulty:hard"
-      skip: true
+# convention (PAIN-POINTS P21). An override with `skip: true` means "this repo
+# owns this label; do not create, do not touch". A `map:` remaps a canonical name
+# onto the repo's native label.
+#
+# EMPTY TODAY, and that is the verified state, not an oversight: the only entry
+# here was for `EpiAware/EpiNow2`, a repo that does not exist in the org. Every
+# real repo uses the canonical `difficulty:*` scheme (policy/repos.yaml sets
+# `difficulty_labels: canonical` by default), so there is nothing to reconcile.
+# Add an entry here only after checking the repo's live label set — an override
+# for a repo that is not in policy/repos.yaml is silently dead config.
+overrides: {}

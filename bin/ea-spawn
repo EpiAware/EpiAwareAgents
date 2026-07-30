@@ -51,6 +51,29 @@ EA_SECCOMP="${EA_SECCOMP:-}"               # v1: default profile (leave unset)
 EA_HARNESS="${EA_HARNESS:-claude-code}"
 EA_ENTRYPOINT="${EA_ENTRYPOINT:-/harness/bin/run-job}"   # DESIGN §4.3
 
+# --- shared Julia package cache (host-side, NOT a docker volume) -------------
+# A container with an empty depot pays a full cold precompile: measured at ~3m13s
+# for the SMALLEST package in the org, and far worse for the Turing-based ones —
+# every container, every night. So the host keeps ONE warm depot
+# (scripts/warm-depot.sh) and every job mounts it READ-ONLY, with a small
+# per-job writable depot layered in front:
+#
+#   JULIA_DEPOT_PATH=/workspace/.julia:/opt/julia-depot-shared
+#
+# Julia writes only to the FIRST entry and reads from all of them, so the shared
+# cache cannot be mutated by a job even though the mount is also enforced `ro`.
+# Measured effect, same package: 3m13s -> 52s.
+#
+# Deliberately a plain host directory, not a docker volume or an image layer:
+# it must outlive image rebuilds, be warmable by the host's own Julia, and be
+# inspectable without docker. It holds only public registry content — no secrets,
+# nothing job-specific — so read-only sharing across jobs leaks nothing.
+#
+# Unset or missing => the mount is skipped and jobs run cold but correct. This is
+# a performance mechanism and must never be a hard dependency.
+EA_JULIA_DEPOT="${EA_JULIA_DEPOT:-$EA_ROOT/cache/julia-depot}"
+EA_JULIA_DEPOT_MOUNT=/opt/julia-depot-shared
+
 HARNESS_MOUNT="$EA_CODE_ROOT/EpiAwareAgents"
 [ -d "$HARNESS_MOUNT" ] || die "harness code tree not found: $HARNESS_MOUNT"
 
@@ -115,8 +138,41 @@ fi
 GH_TOKEN="${GH_TOKEN%%$'\n'*}"   # single line only
 [ -n "$GH_TOKEN" ] || die "no GH token (set EA_GH_TOKEN or --token-file)"
 
+# --- decide whether the shared Julia depot is usable ------------------------
+# Three things must hold, and all three have bitten in practice:
+#   * the directory exists and looks like a depot (a bare mkdir is not one);
+#   * it is READABLE BY UID 1500 — the container uid. A depot warmed as the
+#     operator's own uid with default 0700 dirs fails inside the container with
+#     "IOError: stat(...): permission denied (EACCES)", which surfaces as an
+#     unhelpful Pkg error rather than a permissions one;
+#   * Julia's own version-keyed precompile dir is present, i.e. it was actually
+#     warmed rather than just created.
+# Any miss is a WARNING, never fatal: jobs then run cold but correct.
+DEPOT_SHARED=0
+DEPOT_SKIP_REASON=""
+if [ -z "$EA_JULIA_DEPOT" ]; then
+  DEPOT_SKIP_REASON="EA_JULIA_DEPOT is empty (sharing disabled)"
+elif [ ! -d "$EA_JULIA_DEPOT" ]; then
+  DEPOT_SKIP_REASON="not present: $EA_JULIA_DEPOT (run scripts/warm-depot.sh)"
+elif [ ! -d "$EA_JULIA_DEPOT/registries" ]; then
+  DEPOT_SKIP_REASON="no registries/ — not a warmed depot yet"
+elif ! find "$EA_JULIA_DEPOT/registries" -maxdepth 0 -perm -o=rx >/dev/null 2>&1; then
+  DEPOT_SKIP_REASON="not world-readable, so uid 1500 cannot read it (chmod -R a+rX)"
+else
+  DEPOT_SHARED=1
+fi
+if [ "$DEPOT_SHARED" -eq 0 ] && [ -n "$DEPOT_SKIP_REASON" ]; then
+  printf 'ea-spawn: shared Julia depot unused (%s); this job precompiles cold\n' \
+    "$DEPOT_SKIP_REASON" >&2
+fi
+
 # --- dry-run: validate + print the plan, mutate nothing ---------------------
 if [ "$DRY" -eq 1 ]; then
+  if [ "$DEPOT_SHARED" -eq 1 ]; then
+    depot_line="$EA_JULIA_DEPOT -> $EA_JULIA_DEPOT_MOUNT (ro, shared)"
+  else
+    depot_line="<none: $DEPOT_SKIP_REASON> — cold precompile"
+  fi
   cat <<EOF
 [dry-run] container : $CNAME  image=$EA_IMAGE  net=$EA_NETWORK
 [dry-run] repo/ref  : $REPO @ ${REF:-<default>}  mirror=$MIRROR
@@ -124,6 +180,7 @@ if [ "$DRY" -eq 1 ]; then
 [dry-run] workspace : $WORKDIR -> /workspace (rw)
 [dry-run] harness   : $HARNESS_MOUNT -> /harness (ro)
 [dry-run] creds     : $CREDDIR -> /run/creds (rw, per-job copy; store never mounted)
+[dry-run] depot     : $depot_line
 [dry-run] env-file  : $ENVFILE (mode 600, GH_TOKEN=<redacted>, deleted after create)
 [dry-run] command   : $EA_ENTRYPOINT $KIND
 EOF
@@ -190,6 +247,21 @@ umask 077
   printf 'EA_CREDS_DIR=%s\n' "/run/creds"
   printf 'GH_CONFIG_DIR=%s\n' "/workspace/.gh"
   printf 'GIT_CONFIG_GLOBAL=%s\n' "/workspace/.gitconfig"
+  # $HOME (/home/agent) is on the READ-ONLY rootfs, so every tool that writes
+  # config or cache must be pointed into the writable workspace. The image sets
+  # these too; they are repeated here so the container contract is complete and
+  # visible in --dry-run, not implicit in an image layer.
+  printf 'CLAUDE_CONFIG_DIR=%s\n' "/workspace/.claude-cli"
+  printf 'XDG_CACHE_HOME=%s\n' "/workspace/.cache"
+  printf 'XDG_CONFIG_HOME=%s\n' "/workspace/.config"
+  # Julia depot: per-job writable entry FIRST, shared read-only cache second.
+  # Julia writes only to the first entry, so the shared cache is safe even
+  # before the `ro` mount flag is considered.
+  if [ "$DEPOT_SHARED" -eq 1 ]; then
+    printf 'JULIA_DEPOT_PATH=%s\n' "/workspace/.julia:$EA_JULIA_DEPOT_MOUNT"
+  else
+    printf 'JULIA_DEPOT_PATH=%s\n' "/workspace/.julia"
+  fi
   [ -n "$REF" ]        && printf 'EA_REF=%s\n' "$REF"
   [ -n "$MAX_TURNS" ]  && printf 'EA_MAX_TURNS=%s\n' "$MAX_TURNS"
   [ -n "$EFFORT" ]     && printf 'EA_EFFORT=%s\n' "$EFFORT"
@@ -219,6 +291,10 @@ run_args=(
   -v "$CREDDIR:/run/creds:rw"
   --env-file "$ENVFILE"
 )
+# Shared Julia depot, read-only. Skipped silently when absent so a host that has
+# not warmed one yet still runs correct (just cold) jobs.
+[ "$DEPOT_SHARED" -eq 1 ] && \
+  run_args+=( -v "$EA_JULIA_DEPOT:$EA_JULIA_DEPOT_MOUNT:ro" )
 [ -n "$EA_SECCOMP" ] && run_args+=( --security-opt "seccomp=$EA_SECCOMP" )
 run_args+=( "$EA_IMAGE" "$EA_ENTRYPOINT" "$KIND" )
 

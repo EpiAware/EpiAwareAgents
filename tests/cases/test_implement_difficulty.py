@@ -72,40 +72,40 @@ class TestAllowedDifficultyPolicy(testutil.TempDirCase):
 
     def test_default_policy_is_easy_only(self):
         # (a) no implement_difficulty key at all -> today's exact behaviour.
-        self.write_policy("defaults:\n  tier: triage\nrepos:\n  - name: EpiAware/EpiNow2\n")
-        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/EpiNow2"), {"easy"})
+        self.write_policy("defaults:\n  tier: triage\nrepos:\n  - name: EpiAware/CensoredDistributions.jl\n")
+        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/CensoredDistributions.jl"), {"easy"})
 
     def test_missing_policy_file_fails_closed_to_easy(self):
         os.environ["EA_REPOS_CONFIG"] = self.tmp("does-not-exist.yaml")
-        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/EpiNow2"), {"easy"})
+        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/CensoredDistributions.jl"), {"easy"})
 
     def test_fleet_wide_widen_applies_to_every_repo(self):
         # (b) a fleet-wide widen is visible to every repo that does not override it.
         self.write_policy(
             "defaults:\n  tier: triage\n  implement_difficulty: [easy, medium]\n"
-            "repos:\n  - name: EpiAware/EpiNow2\n  - name: EpiAware/EpiAware.jl\n")
-        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/EpiNow2"),
+            "repos:\n  - name: EpiAware/CensoredDistributions.jl\n  - name: EpiAware/ScoringRules.jl\n")
+        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/CensoredDistributions.jl"),
                          {"easy", "medium"})
-        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/EpiAware.jl"),
+        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/ScoringRules.jl"),
                          {"easy", "medium"})
 
     def test_per_repo_override_replaces_not_merges(self):
         self.write_policy(
             "defaults:\n  tier: triage\n  implement_difficulty: [easy]\n"
             "repos:\n"
-            "  - name: EpiAware/EpiNow2\n    implement_difficulty: [easy, medium, hard]\n"
-            "  - name: EpiAware/EpiAware.jl\n")
-        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/EpiNow2"),
+            "  - name: EpiAware/CensoredDistributions.jl\n    implement_difficulty: [easy, medium, hard]\n"
+            "  - name: EpiAware/ScoringRules.jl\n")
+        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/CensoredDistributions.jl"),
                          {"easy", "medium", "hard"})
         # widening ONE repo must not leak to a repo that did not opt in.
-        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/EpiAware.jl"),
+        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/ScoringRules.jl"),
                          {"easy"})
 
     def test_invalid_values_fail_closed_to_easy(self):
         self.write_policy(
             "defaults:\n  tier: triage\n  implement_difficulty: [nonsense, 42]\n"
-            "repos:\n  - name: EpiAware/EpiNow2\n")
-        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/EpiNow2"), {"easy"})
+            "repos:\n  - name: EpiAware/CensoredDistributions.jl\n")
+        self.assertEqual(IMPLEMENT.allowed_difficulties("EpiAware/CensoredDistributions.jl"), {"easy"})
 
     def test_effort_scales_with_difficulty_and_stays_bounded(self):
         # medium/hard get bounded headroom; a bad edit is CLAMPED, not honoured.
@@ -114,10 +114,10 @@ class TestAllowedDifficultyPolicy(testutil.TempDirCase):
             "  implement_effort:\n"
             "    medium: {max_turns: 120, timeout_s: 6000}\n"
             "    hard: {max_turns: 999999, timeout_s: 999999}\n"
-            "repos:\n  - name: EpiAware/EpiNow2\n")
-        self.assertEqual(IMPLEMENT.effort_for("EpiAware/EpiNow2", "easy"), (80, 3600))
-        self.assertEqual(IMPLEMENT.effort_for("EpiAware/EpiNow2", "medium"), (120, 6000))
-        turns, timeout_s = IMPLEMENT.effort_for("EpiAware/EpiNow2", "hard")
+            "repos:\n  - name: EpiAware/CensoredDistributions.jl\n")
+        self.assertEqual(IMPLEMENT.effort_for("EpiAware/CensoredDistributions.jl", "easy"), (80, 3600))
+        self.assertEqual(IMPLEMENT.effort_for("EpiAware/CensoredDistributions.jl", "medium"), (120, 6000))
+        turns, timeout_s = IMPLEMENT.effort_for("EpiAware/CensoredDistributions.jl", "hard")
         self.assertEqual(turns, IMPLEMENT.EFFORT_MAX_TURNS_CEILING)
         self.assertEqual(timeout_s, IMPLEMENT.EFFORT_TIMEOUT_CEILING_S)
 
@@ -143,7 +143,7 @@ FIXTURE_ISSUES = [
 class TestSelectHonoursDifficultyRamp(testutil.TempDirCase):
     def setUp(self):
         super().setUp()
-        state = {"users": {}, "repos": {"EpiAware/EpiNow2": {
+        state = {"users": {}, "repos": {"EpiAware/CensoredDistributions.jl": {
             "id": 1, "default_branch": "main", "contents": {},
             "issues": FIXTURE_ISSUES, "issue_comments": [], "pulls": [],
         }}}
@@ -160,7 +160,7 @@ class TestSelectHonoursDifficultyRamp(testutil.TempDirCase):
         body = "defaults:\n  tier: triage\n"
         if implement_difficulty is not None:
             body += "  implement_difficulty: [%s]\n" % ", ".join(implement_difficulty)
-        body += "repos:\n  - name: EpiAware/EpiNow2\n"
+        body += "repos:\n  - name: EpiAware/CensoredDistributions.jl\n"
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(body)
         return path
@@ -172,7 +172,7 @@ class TestSelectHonoursDifficultyRamp(testutil.TempDirCase):
             self.ea_root_dir, api_base=self.gh.base_url,
             REPO_ROOT=testutil.REPO_ROOT, EA_REPOS_CONFIG=repos_yaml)
         proc = testutil.run(
-            [sys.executable, IMPLEMENT_PY, "select", "--repo", "EpiAware/EpiNow2",
+            [sys.executable, IMPLEMENT_PY, "select", "--repo", "EpiAware/CensoredDistributions.jl",
              "--state-dir", state_dir, "--job-id", "t1", "--max", "10"],
             env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -228,7 +228,7 @@ class TestGatesRegardlessOfDifficulty(testutil.TempDirCase):
             fh.write(
                 "defaults:\n  tier: triage\n"
                 "  implement_difficulty: [easy, medium, hard]\n"
-                "repos:\n  - name: EpiAware/EpiNow2\n")
+                "repos:\n  - name: EpiAware/CensoredDistributions.jl\n")
         return path
 
     def run_env(self, **over):
@@ -254,7 +254,7 @@ class TestGatesRegardlessOfDifficulty(testutil.TempDirCase):
     def test_review_debt_over_limit_skips_before_any_container_spawns(self):
         # 4 open agent PRs, default gate is 3 -> throttled, whatever difficulty
         # the fully-ramped policy above would otherwise allow.
-        state = {"users": {}, "repos": {"EpiAware/EpiNow2": {
+        state = {"users": {}, "repos": {"EpiAware/CensoredDistributions.jl": {
             "id": 1, "default_branch": "main", "contents": {}, "issues": [],
             "issue_comments": [],
             "pulls": [

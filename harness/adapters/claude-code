@@ -133,7 +133,7 @@ case "$EA_ROLE" in
     # reader + local test execution (the repo's own runner). No write tools.
     ALLOW_TOOLS=(
       "${READ_TOOLS[@]}"
-      "Bash(julia:*)" "Bash(Rscript:*)" "Bash(R CMD:*)"
+      "Bash(julia:*)"
       "Bash(pytest:*)" "Bash(make test:*)" "Bash(make:*)"
     )
     ;;

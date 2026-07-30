@@ -73,10 +73,10 @@ App page → **Install App** → the EpiAware org → **Only select repositories
 Select exactly the repos in `policy/repos.yaml` (the two lists must match — a
 repo not in both is not touched):
 
-- `EpiAware/EpiAware.jl`
-- `EpiAware/EpiNow2`
-- `EpiAware/epinowcast`
-- `EpiAware/primarycensored`
+- `EpiAware/CensoredDistributions.jl`
+- `EpiAware/CensoredDistributions.jl`
+- `EpiAware/ScoringRules.jl`
+- `EpiAware/ComposedDistributions.jl`
 - `EpiAware/EpiAwareAgents`
 - `EpiAware/EpiAwareAgentReports` (the **private** reports repo — report-publish
   token only, §3.2)

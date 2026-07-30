@@ -7,10 +7,27 @@
 # Anthropic credential is copied into a tmpfs at spawn (never in the image, never
 # a layer). Build this image with a plain `docker build`; it takes no secrets.
 #
-# It carries exactly what a Julia/R maintenance agent needs, plus the two
-# binaries Claude Code's native Linux sandbox depends on (bubblewrap + socat,
-# DESIGN §4.4 / docs snapshot §4) so the in-container OS-level sandbox can run as
-# defence-in-depth on top of Docker.
+# It carries exactly what a Julia maintenance agent needs — Julia, git, `gh`, a C
+# toolchain — plus the two binaries Claude Code's native Linux sandbox depends on
+# (bubblewrap + socat, DESIGN §4.4 / docs snapshot §4) so the in-container
+# OS-level sandbox can run as defence-in-depth on top of Docker.
+#
+# TWO THINGS TO UNDERSTAND BEFORE EDITING THIS FILE
+#
+# 1. $HOME IS READ-ONLY AT RUNTIME. ea-spawn runs `--read-only` and mounts
+#    nothing at /home/agent, so any tool that needs to write config or cache must
+#    be redirected into /workspace (see the ENV block). Adding a tool that
+#    silently writes to $HOME will fail only in production, never in a
+#    `docker run` smoke test that happens to be writable.
+#
+# 2. THE JULIA DEPOT IS SHARED, READ-ONLY, FROM THE HOST. A cold depot costs
+#    ~3 minutes of precompilation for the SMALLEST package in the org and far
+#    more for the Turing-based ones — per container, every night. ea-spawn mounts
+#    the host's shared package cache at /opt/julia-depot-shared and sets
+#    JULIA_DEPOT_PATH to "<per-job writable>:<that>", so downloads and precompile
+#    caches are reused. This is why JULIA_VERSION here must match the Julia that
+#    warmed that depot (scripts/warm-depot.sh): precompile caches are keyed by
+#    Julia version, so a mismatch silently reverts to full cold builds.
 #
 # ---------------------------------------------------------------------------
 # MONTHLY-REBUILD POLICY (DESIGN §4.3, §7.4 / realism 1.5)
@@ -35,23 +52,72 @@
 FROM debian:bookworm-slim
 
 # --- pinned versions (bumped only at the monthly rebuild) -------------------
-# All are PLACEHOLDERS: set the exact versions your monthly rebuild verified.
-ARG JULIA_VERSION=1.10.0            # TODO(monthly): pin to the verified Julia release
-ARG JULIA_MAJOR=1.10
-ARG CLAUDE_CLI_VERSION=0.0.0        # TODO(monthly): pin the exact `claude` CLI version
-                                    #   (e.g. @anthropic-ai/claude-code@<x.y.z>)
+# These are REAL, VERIFIED defaults, not placeholders: the previous
+# CLAUDE_CLI_VERSION=0.0.0 meant `docker build` could not succeed at all, so this
+# image had never been built and every downstream assumption about it was
+# untested. Keep them real — a placeholder here is indistinguishable from a
+# broken pin at 3am.
+#
+# JULIA_VERSION tracks the LATEST STABLE release, and must match the Julia that
+# built the shared depot on the host (deploy/host.env.example EA_JULIA_DEPOT /
+# scripts/warm-depot.sh). Julia's precompile cache is keyed by version, so an
+# image on a different minor gets ZERO precompile reuse from the shared depot —
+# it still works, it is just slow again, which is the whole problem this pin
+# exists to avoid. `scripts/doctor.sh --check depot` compares the two.
+ARG JULIA_VERSION=1.12.6
+ARG JULIA_MAJOR=1.12
+ARG CLAUDE_CLI_VERSION=2.1.220
+# `gh` from a pinned upstream tarball rather than apt: bookworm ships 2.23.0
+# (Feb 2023) and the fleet leans on `gh api` heavily. Same discipline as Julia
+# below — one explicit version, bumped in the monthly PR.
+ARG GH_VERSION=2.96.0
 ARG TARGETARCH=amd64
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
+    # Depot layout: bin/ea-spawn sets the real JULIA_DEPOT_PATH per job as
+    # "<per-job writable>:<shared read-only>" so packages and precompile caches
+    # are REUSED across containers (DESIGN §4.3, scripts/warm-depot.sh). The
+    # single-entry default below is the standalone fallback when no shared depot
+    # is mounted; it works, but pays a full cold precompile every job.
     JULIA_DEPOT_PATH=/workspace/.julia \
-    # keep Claude Code / gh / git config inside the writable workspace (§3.3.4)
-    HOME=/home/agent
+    # Resolve packages and artifacts through the PkgServer ONLY. Julia otherwise
+    # falls back to fetching artifacts from GitHub release assets, which redirect
+    # to objects.githubusercontent.com — a host the v3 egress proxy blocks
+    # UNCONDITIONALLY as an exfil channel (policy/egress/README.md). Without this
+    # the block turns into "Julia randomly cannot install things" (§4.4).
+    JULIA_PKG_SERVER=https://pkg.julialang.org \
+    # Never let a job mutate a shared Manifest as a side effect of resolving.
+    JULIA_PKG_PRESERVE_TIERED_INSTALLED=true \
+    HOME=/home/agent \
+    # $HOME is on the READ-ONLY rootfs (ea-spawn runs --read-only and mounts
+    # nothing at /home/agent), so every tool that wants to write config must be
+    # pointed at the writable workspace explicitly. ea-spawn re-exports these
+    # too; setting them here keeps a bare `docker run` of this image usable.
+    CLAUDE_CONFIG_DIR=/workspace/.claude-cli \
+    XDG_CACHE_HOME=/workspace/.cache \
+    XDG_CONFIG_HOME=/workspace/.config \
+    GH_CONFIG_DIR=/workspace/.gh \
+    GIT_CONFIG_GLOBAL=/workspace/.gitconfig \
+    NPM_CONFIG_CACHE=/workspace/.cache/npm
 
-# --- OS toolchain: Julia + R + git + the sandbox helpers --------------------
+# --- OS toolchain: Julia + git + gh + the sandbox helpers -------------------
 # bubblewrap + socat are REQUIRED by Claude Code's native Linux sandbox
 # (DESIGN §4.4). git is used only against the disposable in-workspace clone.
+#
+# `gh` is installed from a pinned tarball in its own layer below — it is not
+# optional: every role's tool profile in harness/adapters/claude-code grants
+# `Bash(gh api:*)` / `gh pr view` / `gh issue view`, the job prompts tell the
+# agent to read GitHub that way, and policy/egress/*.txt allow api.github.com for
+# exactly this. It was missing entirely, so every one of those calls would have
+# failed as "command not found".
+#
+# R is deliberately ABSENT. The EpiAware org ships Julia packages only (see
+# policy/repos.yaml); r-base + r-base-dev + the -dev headers were ~1GB of image
+# for a language no fleet repo uses. Re-add them here, together with `pandoc`
+# (which R CMD check needs for vignettes and which was also missing), if an R
+# repo ever joins the fleet.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
@@ -60,12 +126,7 @@ RUN set -eux; \
         git \
         bubblewrap \
         socat \
-        r-base \
-        r-base-dev \
         build-essential \
-        libcurl4-openssl-dev \
-        libssl-dev \
-        libxml2-dev \
         nodejs \
         npm \
         jq \
@@ -87,7 +148,24 @@ RUN set -eux; \
     tar -xzf /tmp/julia.tar.gz -C /opt/julia --strip-components=1; \
     rm -f /tmp/julia.tar.gz; \
     ln -s /opt/julia/bin/julia /usr/local/bin/julia; \
-    julia --version
+    julia --version; \
+    # record the built Julia version so scripts/doctor.sh --check depot can
+    # compare it against the shared depot's version without starting Julia.
+    julia --version | awk '{print $NF}' > /etc/julia-version
+
+# --- the pinned GitHub CLI (tarball, not apt — see GH_VERSION above) --------
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+        amd64) gharch=amd64 ;; \
+        arm64) gharch=arm64 ;; \
+        *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    url="https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gharch}.tar.gz"; \
+    curl -fsSL "$url" -o /tmp/gh.tar.gz; \
+    tar -xzf /tmp/gh.tar.gz -C /tmp; \
+    install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${gharch}/bin/gh" /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${gharch}"; \
+    gh --version
 
 # --- the pinned Claude Code CLI ---------------------------------------------
 # PINNED, never `latest` (realism 1.5). The monthly rebuild is the only place
@@ -99,18 +177,26 @@ RUN set -eux; \
     npm cache clean --force
 
 # --- non-root user 1500 (matches ea-spawn --user 1500:1500, DESIGN §4.3) ----
-# The container runs read-only with this uid; $HOME and the depot live on the
-# writable tmpfs/workspace, never in a baked layer.
+# The container runs read-only with this uid, so /home/agent is NOT writable at
+# runtime — nothing may depend on writing there. Every tool that wants a config
+# or cache dir is redirected into /workspace by the ENV block above.
+#
+# The shared-depot mountpoint is created here (empty, root-owned, world-readable)
+# so the read-only bind has somewhere to land even on a read-only rootfs; when no
+# shared depot is mounted it simply stays empty and Julia ignores it.
 RUN set -eux; \
     groupadd --gid 1500 agent; \
     useradd --uid 1500 --gid 1500 --create-home --home-dir /home/agent \
         --shell /usr/sbin/nologin agent; \
-    mkdir -p /home/agent/.claude; \
+    mkdir -p /home/agent/.claude /opt/julia-depot-shared; \
+    chmod 0555 /opt/julia-depot-shared; \
     chown -R 1500:1500 /home/agent
 
-# The harness code is bind-mounted read-only at /harness by ea-spawn; the
-# workspace clone at /workspace (rw); creds copied into /run/creds (rw tmpfs).
-# None of those are baked here — declared for documentation only.
+# Mount points, declared for documentation only — nothing is baked here:
+#   /workspace              (rw)  the disposable single-repo clone + per-job depot
+#   /harness                (ro)  this repo at the pinned tag
+#   /run/creds              (rw)  per-job copy of the Anthropic credential
+#   /opt/julia-depot-shared (ro)  the host's shared Julia package cache
 VOLUME ["/workspace"]
 WORKDIR /workspace
 

@@ -60,7 +60,9 @@ per-job credential copy — the persistent store is never mounted, DESIGN §3.3.
 these appear): `EA_PERMISSION_MODE` (default `default` — relies on
 `.claude/settings.json` allow-rules + native sandbox for non-interactive
 auto-allow; unlisted tools auto-deny in `-p` mode, they never hang),
-`EA_OUTPUT_SCHEMA` (path passed to `--json-schema` if set),
+`EA_OUTPUT_SCHEMA` (path to the job's `schema.json`; the adapter reads it,
+strips the `$schema`/`$id` annotations the CLI cannot resolve, and passes the
+remainder INLINE to `--json-schema` — that flag takes a schema, not a path),
 `EA_FALLBACK_TIER` (tier resolved and passed to `--fallback-model`),
 `EA_MOCK_FIXTURES` / `EA_MOCK_FIXTURE` (mock adapter only, §5).
 
@@ -78,11 +80,11 @@ Callers (`agentctl`, `jobs/*/run.sh`, and on the host `bin/finish-job` /
   "status": "ok",
   "summary": "Triaged 6 issues; applied difficulty labels. No writes needed.",
   "artifacts": [
-    { "kind": "comment", "url": "https://github.com/EpiAware/EpiNow2/issues/812#issuecomment-…", "note": "status comment" }
+    { "kind": "comment", "url": "https://github.com/EpiAware/CensoredDistributions.jl/issues/812#issuecomment-…", "note": "status comment" }
   ],
-  "changed_files": [ "R/estimate.R", "tests/testthat/test-estimate.R" ],
+  "changed_files": [ "src/censored.jl", "test/censored_tests.jl" ],
   "events": [
-    { "type": "issue_triaged", "repo": "EpiAware/EpiNow2", "number": 812 }
+    { "type": "issue_triaged", "repo": "EpiAware/CensoredDistributions.jl", "number": 812 }
   ],
   "usage": {
     "tier": "mid",

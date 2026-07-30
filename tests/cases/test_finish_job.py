@@ -44,7 +44,7 @@ class TestFinishJob(testutil.TempDirCase):
 
     def run_finish_job(self, extra_args=None, max_lines=400):
         argv = [sys.executable, FINISH_JOB,
-                "--workspace", self.workspace, "--repo", "EpiAware/EpiNow2",
+                "--workspace", self.workspace, "--repo", "EpiAware/CensoredDistributions.jl",
                 "--declared-files", self.declared, "--mirror", self.mirror,
                 "--max-lines", str(max_lines)]
         argv += extra_args or []

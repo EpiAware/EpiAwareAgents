@@ -51,7 +51,7 @@ class TestTriageSelectors(testutil.TempDirCase):
         jobs/10-triage/triage.py state_path/save_state) so issue `number` looks
         previously-triaged-but-now-stale, exercising the RE-TRIAGE selector
         path (DESIGN §5.3)."""
-        tok = "EpiAware_EpiNow2-%d" % number
+        tok = "EpiAware_CensoredDistributions.jl-%d" % number
         path = os.path.join(self.state_dir, "seen", tok + ".json")
         testutil.write_json(path, {"comments": comments, "body_sha256": sha(body)})
 
@@ -59,13 +59,13 @@ class TestTriageSelectors(testutil.TempDirCase):
         # 812 was previously triaged with far fewer comments than it now has
         # (fixture: comments=6) -> stale -> re-triage clears ea:triaged and
         # re-selects it (RETRIGGER_NEW_COMMENTS default is 5).
-        body_812 = self.state["repos"]["EpiAware/EpiNow2"]["issues"][1]["body"]
+        body_812 = self.state["repos"]["EpiAware/CensoredDistributions.jl"]["issues"][1]["body"]
         self.seed_prior_triage_state(812, comments=0, body=body_812)
 
         taskfile = self.tmp("task.json")
         proc = testutil.run(
             [sys.executable, TRIAGE_PY, "select",
-             "--repo", "EpiAware/EpiNow2", "--out-task", taskfile,
+             "--repo", "EpiAware/CensoredDistributions.jl", "--out-task", taskfile,
              "--state-dir", self.state_dir, "--job-id", "t1", "--max", "30"],
             env=self.env(),
         )
@@ -100,14 +100,14 @@ class TestTriageSelectors(testutil.TempDirCase):
         # seed it reads as "nothing to compare against" and select() skips it
         # (DESIGN §5.3 only re-triages a KNOWN-stale issue). Seed a prior state
         # with far fewer comments so it is selected as stale, same as above.
-        body_812 = self.state["repos"]["EpiAware/EpiNow2"]["issues"][1]["body"]
+        body_812 = self.state["repos"]["EpiAware/CensoredDistributions.jl"]["issues"][1]["body"]
         self.seed_prior_triage_state(812, comments=0, body=body_812)
 
         # 1. select
         taskfile = self.tmp("task.json")
         proc = testutil.run(
             [sys.executable, TRIAGE_PY, "select",
-             "--repo", "EpiAware/EpiNow2", "--out-task", taskfile,
+             "--repo", "EpiAware/CensoredDistributions.jl", "--out-task", taskfile,
              "--state-dir", self.state_dir, "--job-id", "t2", "--max", "30"],
             env=self.env(),
         )
@@ -131,7 +131,7 @@ class TestTriageSelectors(testutil.TempDirCase):
         #    code-ownership, ea:triaged written LAST.
         proc = testutil.run(
             [sys.executable, TRIAGE_PY, "apply",
-             "--repo", "EpiAware/EpiNow2", "--task", taskfile,
+             "--repo", "EpiAware/CensoredDistributions.jl", "--task", taskfile,
              "--workdir", workdir, "--state-dir", self.state_dir,
              "--job-id", "t2"],
             env=self.env(),
@@ -142,7 +142,7 @@ class TestTriageSelectors(testutil.TempDirCase):
                       if m["method"] == "POST" and m["path"].endswith("/labels")]
 
         def labels_for(number):
-            prefix = "/repos/EpiAware/EpiNow2/issues/%d/labels" % number
+            prefix = "/repos/EpiAware/CensoredDistributions.jl/issues/%d/labels" % number
             return [m["body"]["labels"][0] for m in label_calls if m["path"] == prefix]
 
         # 811: difficulty:easy from the fixture, no design_wanted requested.
@@ -163,8 +163,8 @@ class TestPolicyRepoSelector(testutil.TempDirCase):
             fh.write(
                 "defaults:\n  tier: triage\n"
                 "repos:\n"
-                "  - name: EpiAware/EpiNow2\n    tier: write\n"
-                "  - name: EpiAware/primarycensored\n"
+                "  - name: EpiAware/CensoredDistributions.jl\n    tier: write\n"
+                "  - name: EpiAware/ComposedDistributions.jl\n"
                 "  - name: NotEpiAware/other\n"   # must be dropped (wrong org)
             )
         script = (
@@ -184,8 +184,8 @@ class TestPolicyRepoSelector(testutil.TempDirCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
         rows = {ln.split("\t")[0]: ln.split("\t")[1] for ln in lines}
-        self.assertEqual(rows.get("EpiAware/EpiNow2"), "write")
-        self.assertEqual(rows.get("EpiAware/primarycensored"), "triage")
+        self.assertEqual(rows.get("EpiAware/CensoredDistributions.jl"), "write")
+        self.assertEqual(rows.get("EpiAware/ComposedDistributions.jl"), "triage")
         self.assertNotIn("NotEpiAware/other", rows)
 
 

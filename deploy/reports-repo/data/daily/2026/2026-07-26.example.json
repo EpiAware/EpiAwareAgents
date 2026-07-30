@@ -6,7 +6,7 @@
   "narrative": {
     "headline": "1 PR ready for your review; the oldest blocked item is now 9 nights old.",
     "bullets": [
-      "EpiNow2 #812 passed internal review and is waiting on you.",
+      "CensoredDistributions.jl #812 passed internal review and is waiting on you.",
       "2 new issues triaged, 3 designs posted, 2 CI failures fixed overnight.",
       "1 mention from a verified org member was declined (not authorized) and rate-limited.",
       "Usage sat in the green band: $24.80 API-equivalent, no limit errors."
@@ -34,23 +34,23 @@
   "actions": [
     {
       "type": "pr_ready",
-      "repo": "EpiAware/EpiNow2",
+      "repo": "EpiAware/CensoredDistributions.jl",
       "number": 812,
-      "url": "https://github.com/EpiAware/EpiNow2/pull/812",
+      "url": "https://github.com/EpiAware/CensoredDistributions.jl/pull/812",
       "summary": "Fix off-by-one in the forecast horizon default; tests added."
     },
     {
       "type": "ci_fixed",
-      "repo": "EpiAware/EpiAware.jl",
+      "repo": "EpiAware/CensoredDistributions.jl",
       "number": 337,
-      "url": "https://github.com/EpiAware/EpiAware.jl/pull/337",
+      "url": "https://github.com/EpiAware/CensoredDistributions.jl/pull/337",
       "summary": "Re-pinned a moved Manifest entry so CI is green again."
     },
     {
       "type": "design_posted",
-      "repo": "EpiAware/EpiNow2",
+      "repo": "EpiAware/CensoredDistributions.jl",
       "number": 799,
-      "url": "https://github.com/EpiAware/EpiNow2/issues/799",
+      "url": "https://github.com/EpiAware/CensoredDistributions.jl/issues/799",
       "summary": "Design for the new observation-model option, marked difficulty:medium."
     }
   ],

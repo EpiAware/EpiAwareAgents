@@ -91,6 +91,7 @@ Callers (`agentctl`, `jobs/*/run.sh`, and on the host `bin/finish-job` /
     "input_tokens": 41233,
     "output_tokens": 2104,
     "cache_read_tokens": 38000,
+    "cache_creation_tokens": 40404,
     "num_turns": 7,
     "duration_s": 96.4,
     "api_equiv_usd": 0.42,
@@ -132,7 +133,10 @@ Callers (`agentctl`, `jobs/*/run.sh`, and on the host `bin/finish-job` /
 - **`usage`** *(object)* — always populated by the adapter from the backend, so
   it cannot be faked by model text:
   - `tier`, `model`, `auth_mode` — echoed from the resolved run.
-  - `input_tokens`, `output_tokens`, `cache_read_tokens` — token counts.
+  - `input_tokens`, `output_tokens`, `cache_read_tokens`,
+    `cache_creation_tokens` — token counts. Report cache creation as well as
+    cache reads: writing a large pinned system prompt to cache dominates the
+    token count of a short job, so omitting it under-reports badly.
   - `num_turns`, `duration_s` — run size.
   - `api_equiv_usd` — API-equivalent cost the backend reports (real spend in
     `api` mode; the CLI's equivalent estimate in `subscription` mode). Feeds the

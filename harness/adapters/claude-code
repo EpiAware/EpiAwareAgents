@@ -173,7 +173,28 @@ claude_args=(
 [ -n "$FALLBACK_MODEL" ]     && claude_args+=( --fallback-model "$FALLBACK_MODEL" )
 [ -n "${EA_MAX_BUDGET_USD:-}" ] && claude_args+=( --max-budget-usd "$EA_MAX_BUDGET_USD" )
 if [ -n "${EA_OUTPUT_SCHEMA:-}" ] && [ -r "${EA_OUTPUT_SCHEMA:-}" ]; then
-  claude_args+=( --json-schema "$EA_OUTPUT_SCHEMA" )
+  # `--json-schema` takes the schema INLINE as a JSON string, not a path (a path
+  # is rejected with "not valid JSON: Unrecognized token '/'"). It is also
+  # validated against the CLI's own bundled meta-schemas, which do not include a
+  # resolver for the 2020-12 `$schema` URI — leaving `$schema` (or `$id`) in
+  # place fails with "no schema with key or ref …/2020-12/schema". So we read the
+  # file, strip those two annotation keys, and pass the compacted remainder.
+  #
+  # Both mistakes are INVISIBLE to harness/adapters/mock (which reads the schema
+  # file itself), so they only ever surface on a real model call — which is why
+  # tests/cases/test_claude_adapter_schema.py asserts this shape directly.
+  SCHEMA_INLINE="$(python3 - "$EA_OUTPUT_SCHEMA" <<'PY'
+import json, sys
+with open(sys.argv[1]) as fh:
+    schema = json.load(fh)
+if not isinstance(schema, dict):
+    sys.exit("output schema must be a JSON object")
+for annotation in ("$schema", "$id"):
+    schema.pop(annotation, None)
+json.dump(schema, sys.stdout, separators=(",", ":"))
+PY
+  )" || die "could not prepare output schema: $EA_OUTPUT_SCHEMA"
+  claude_args+=( --json-schema "$SCHEMA_INLINE" )
 fi
 
 # In `api` mode the key is already in the env (ea-spawn env-file). In
@@ -256,6 +277,7 @@ except Exception:
 usage = {
     "tier": tier, "model": model, "auth_mode": auth_mode,
     "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+    "cache_creation_tokens": 0,
     "num_turns": 0, "duration_s": 0.0, "api_equiv_usd": 0.0,
     "is_error": False, "session_id": "",
 }
@@ -267,6 +289,12 @@ if isinstance(wrapper, dict):
     usage["output_tokens"]     = int(u.get("output_tokens", 0) or 0)
     usage["cache_read_tokens"] = int(u.get("cache_read_input_tokens",
                                      u.get("cache_read_tokens", 0)) or 0)
+    # Cache CREATION is the dominant token cost of a short job (a large pinned
+    # system prompt is written to cache on the first turn), so omitting it made
+    # the /usage page under-report by an order of magnitude. Spend accounting
+    # itself uses the backend's own `total_cost_usd` and was never wrong.
+    usage["cache_creation_tokens"] = int(u.get("cache_creation_input_tokens",
+                                         u.get("cache_creation_tokens", 0)) or 0)
     usage["num_turns"]         = int(wrapper.get("num_turns", 0) or 0)
     dur_ms = wrapper.get("duration_ms")
     if dur_ms is not None:
@@ -308,6 +336,13 @@ else:
 summary = ""
 if isinstance(payload, dict) and isinstance(payload.get("summary"), str):
     summary = payload["summary"]
+elif payload is not None:
+    # A schema-constrained job (a reader) returns its decision record as the
+    # whole result and defines no `summary` field. Dumping that JSON verbatim
+    # into `summary` puts a raw blob on the daily report, so describe the record
+    # instead — the record itself is preserved in .ea-output.json.
+    keys = ", ".join(sorted(payload)) or "no fields"
+    summary = "Structured record returned (%s)." % keys
 elif isinstance(result_text, str):
     summary = result_text.strip().splitlines()[0] if result_text.strip() else ""
 if timed_out and not summary:
@@ -362,9 +397,15 @@ PY
 STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$RESULT_FILE" 2>/dev/null || echo fail)"
 rm -f -- "$CHANGED" 2>/dev/null || true
 
-# surface backend stderr for the host transcript, but never to the result file
+# surface backend stderr for the host transcript, but never to the result file.
+# The prefix contains '/' and '[', so it is neither a safe sed replacement nor a
+# safe sed regex — an earlier `sed 's/^/adapter/claude-code…/'` failed on every
+# invocation ("unknown option to `s'") and silently discarded the ONLY diagnostic
+# a red job leaves behind. Use a plain read loop; no expression parsing at all.
 if [ -s "$ERR" ]; then
-  sed 's/^/adapter/claude-code[stderr]: /' "$ERR" >&2 || true
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf 'adapter/claude-code[stderr]: %s\n' "$line" >&2
+  done < "$ERR"
 fi
 
 # --- map to the harness exit code (INTERFACE.md §3) ------------------------

@@ -121,18 +121,22 @@ control.
 
 ## Org conventions
 
-The EpiAware org ships **Julia** packages (e.g. `EpiAware.jl`) and **R**
-packages (e.g. `EpiNow2`). Path-scoped conventions live in `.claude/rules/` and
-are authoritative for style; the summary here is orientation only.
+The EpiAware org ships **Julia** packages only — a family of small, composable
+distribution and inference packages (`CensoredDistributions.jl`,
+`ComposedDistributions.jl`, `ComposableTuringIDModels.jl`, …) plus docs sites.
+There is **no R** in the org. Path-scoped conventions live in `.claude/rules/`
+and are authoritative for style; the summary here is orientation only.
 
-- **Julia:** respect `Manifest.toml` — never run `Pkg.update()` outside the
-  `45-deps` job. Follow the project's formatter/style config; keep public API
-  and docstrings intact; add tests with changes. See @.claude/rules/julia.md.
-- **R:** follow the tidyverse/package style the repo already uses (roxygen2
-  docs, `testthat` tests, `R CMD check` clean). Don't reformat unrelated code.
-  See @.claude/rules/r.md.
+- **Julia:** the packages do **not** track `Manifest.toml` — resolve fresh and
+  never commit one. Never run `Pkg.update()` outside the `45-deps` job. Follow
+  the project's formatter/style config; keep public API and docstrings intact;
+  add tests with changes. See @.claude/rules/julia.md.
 - **Docs:** match the existing docs framework and tone; small, focused edits.
   See @.claude/rules/docs.md.
+- **Don't fight the other robots.** Every package already runs its own
+  `claude.yml` / `claude-code-review.yml` Actions and is kept in sync from a
+  template. Files under template control will be reverted by the next sync, so
+  a change there is wasted work — raise an attention item instead.
 - **Per repo:** the fleet list, tiers, and per-repo notes live in
   `policy/repos.yaml`; canonical labels in `policy/labels.yaml`. Honour per-repo
   overrides.

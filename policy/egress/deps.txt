@@ -29,6 +29,9 @@ codeload.github.com /
 # Julia General registry + package server (Pkg.update / resolve).
 pkg.julialang.org /
 
-# CRAN mirrors (see implement.txt for why both are listed).
-cran.r-project.org /
-cloud.r-project.org /
+# The PkgServer is the ONLY sanctioned package/artifact source. Julia otherwise
+# falls back to GitHub release assets for *_jll artifacts, which redirect to
+# objects.githubusercontent.com — blocked unconditionally by
+# containers/proxy-addon.py. containers/Dockerfile.agent pins JULIA_PKG_SERVER
+# and scripts/depot.sh pre-fetches on the host so this path is not hit;
+# a `forbidden-host` denial whose reason mentions a julia artifact means it was.

@@ -21,17 +21,48 @@
 # BEFORE the first 00-sync (PAIN-POINTS P21); `difficulty_labels` records
 # whether the canonical difficulty:* scheme is native or mapped.
 
+# ---------------------------------------------------------------------------
+# THIS LIST IS VERIFIED AGAINST THE LIVE ORG. Re-verify with
+#   gh repo list EpiAware --limit 60
+# before adding an entry. The previous version of this file named four repos
+# that DO NOT EXIST (EpiAware.jl, EpiNow2, epinowcast, primarycensored) and
+# described the org as shipping R packages, which it does not. Since bin/ea-spawn
+# hard-refuses any repo outside `EpiAware/*` and every selector reads this file,
+# the effect was a fleet pointed at zero real repositories. A name here that does
+# not resolve is not a cosmetic error — it is a silently inert fleet, so
+# `tests/cases/test_repos_policy.py` now asserts the shape of every entry.
+#
+# The org is Julia-only today. No R repo exists in it, so all R-specific config
+# has been removed (see also containers/Dockerfile.agent, which no longer carries
+# ~1GB of R toolchain). If an R repo ever joins, restore: an R rules file, the
+# CRAN egress hosts, and r-base + pandoc in the image.
+#
+# COEXISTENCE NOTE: every package below already runs `claude.yml` and
+# `claude-code-review.yml` GitHub Actions of its own, and is kept in sync from a
+# template (`template-sync.yaml`, sourced from EpiAwarePackageTools.jl). So this
+# fleet is the THIRD automated writer in these repos. Two consequences worth
+# holding onto: fleet PRs that touch template-managed files will be reverted by
+# the next template sync, and review-debt gating (DESIGN §5.7) should count the
+# existing Actions' PRs too, not just the fleet's.
+# ---------------------------------------------------------------------------
+
 defaults:
-  lang: unknown
+  lang: julia
   tier: triage
   # Dependency posture (DESIGN §5.8 / PAIN-POINTS P23): does 45-deps drive
   # dep-bumps itself, or only unstick an existing bot's PRs?
   #   fleet      — 45-deps opens the weekly dep-bump PR.
   #   compathelper / dependabot — that tool owns bumps; 45-deps only unsticks.
   #   none       — no dependency automation for this repo.
-  deps: none
+  deps: dependabot               # org-wide: every package ships dependabot.yml
   difficulty_labels: canonical   # uses ea/difficulty:* as-is
-  authz: codeowners              # codeowners | allowlist | both
+  # `allowlist`, not `codeowners`: verified 2026-07-30, NO repo in the org has a
+  # CODEOWNERS file except EpiAwareAgents itself. Mention authority therefore
+  # resolves solely from policy/authorized-users.yaml, and the fleet fails closed
+  # for any repo missing from it (DESIGN §5.4 / PAIN-POINTS P14). Move a repo to
+  # `codeowners`/`both` only once a CODEOWNERS file actually lands on its default
+  # branch.
+  authz: allowlist               # codeowners | allowlist | both
 
   # --- 50-implement's difficulty ramp (DESIGN §9 v3 "widen implement caps/
   # difficulty") ---------------------------------------------------------
@@ -61,50 +92,101 @@ defaults:
   #   medium: {max_turns: 110, timeout_s: 5400}   # 90 min
   #   hard:   {max_turns: 150, timeout_s: 7200}   # 120 min
 
+# Every entry below was confirmed present in the org on 2026-07-30. The two
+# `*.jl` names GitHub reports with no default branch (GenerationTime.jl,
+# ReproductionNumber.jl) are deliberately ABSENT: they are empty placeholders,
+# there is nothing to triage or build, and 00-sync already reports them as
+# "empty (skipped)".
 repos:
-  - name: EpiAware/EpiAware.jl
-    lang: julia
+  # --- the composable-distributions family ---------------------------------
+  # Small, focused Julia packages with a shared template and a common test
+  # setup. These are the fleet's natural home: tight scope, real test suites,
+  # and changes that stay localised.
+  - name: EpiAware/CensoredDistributions.jl
     tier: write
-    deps: compathelper           # CompatHelper already runs; fleet only unsticks
-    authz: both
     notes: >
-      Reference Julia package for the org. Respect Manifest.toml; Pkg.update
-      only ever in 45-deps. Formatter/style config is authoritative
-      (see .claude/rules/julia.md).
+      Censored event tools for Distributions.jl. Warm depot target
+      (scripts/depot.sh); ~135 deps, the cheapest package to build.
 
-  - name: EpiAware/EpiNow2
-    lang: r
+  - name: EpiAware/ComposedDistributions.jl
     tier: write
-    deps: none                   # CRAN package; deps managed by maintainers
-    difficulty_labels: mapped    # EpiNow2 has its own difficulty scheme — MAP,
-                                 # do not re-colour (DESIGN §5.2, P21)
-    authz: codeowners
+    notes: Composing distributions from parts.
+
+  - name: EpiAware/ConvolvedDistributions.jl
+    tier: write
+    notes: Convolutions of distributions.
+
+  - name: EpiAware/LoweredDistributions.jl
+    tier: write
+    notes: Lowered representations of distributions.
+
+  - name: EpiAware/ModifiedDistributions.jl
+    tier: write
+    notes: Modified behaviour for Distributions.jl distributions.
+
+  - name: EpiAware/ReparameterisedDistributions.jl
+    tier: write
+    notes: Switching parameterisations between distributions.
+
+  - name: EpiAware/DistributionsInference.jl
+    tier: write
+    notes: Inference over distribution parameters.
+
+  # --- heavier / more sensitive packages ------------------------------------
+  - name: EpiAware/ComposableTuringIDModels.jl
+    tier: triage
     notes: >
-      Flagship R package feeding public-health work — treat as a supply-chain
-      target (DESIGN §4.1). tidyverse/roxygen2/testthat conventions
-      (see .claude/rules/r.md).
+      Composable Turing.jl infectious disease models. READ-MOSTLY on purpose:
+      the Turing/AD dependency closure is the org's most expensive to build and
+      the most sensitive to a careless change. Promote to `write` only after the
+      warm depot is proven to keep its build inside the job budget.
 
-  - name: EpiAware/epinowcast
-    lang: r
+  - name: EpiAware/EpiAwareADTools.jl
+    tier: triage
+    notes: >
+      Automatic-differentiation safety machinery. Read-mostly: AD correctness
+      failures are silent and expensive, and are not something to trickle
+      easy-difficulty PRs into.
+
+  - name: EpiAware/ScoringRules.jl
     tier: write
-    deps: none
-    authz: codeowners
-    notes: R nowcasting package. R CMD check must stay clean.
+    notes: Proper scoring rules for probabilistic forecasts.
 
-  - name: EpiAware/primarycensored
-    lang: r
+  - name: EpiAware/EpiAwarePackageTools.jl
+    tier: triage
+    notes: >
+      Ecosystem test/packaging utilities AND the source of the org's
+      `template-sync` workflow. Read-mostly: a change here propagates to every
+      other package in the org on the next sync, which is far past the blast
+      radius the implement job is calibrated for.
+
+  - name: EpiAware/JuliaForIDM
+    tier: triage
+    deps: compathelper           # the one repo where CompatHelper owns bumps
+    notes: >
+      Applied infectious disease modelling companion package. Read-mostly.
+
+  # --- docs / prose targets -------------------------------------------------
+  - name: EpiAware/tutorials
+    lang: docs
     tier: triage
     deps: none
-    authz: allowlist             # no CODEOWNERS yet -> allowlist is the source
-    notes: >
-      Smaller utility package; read-mostly. Precondition: keep an
-      authorized-users allowlist entry until a CODEOWNERS file lands.
+    notes: Quarto tutorials site. Docs conventions (.claude/rules/docs.md).
 
+  - name: EpiAware/epiaware.github.io
+    lang: docs
+    tier: triage
+    deps: none
+    notes: >
+      Organisation site. Read-mostly. NOTE the fleet must never fetch from
+      *.github.io — that host is blocked as an exfil channel
+      (policy/egress/README.md); work from the checkout instead.
+
+  # --- the fleet's own repo -------------------------------------------------
   - name: EpiAware/EpiAwareAgents
     lang: mixed
     tier: write
-    deps: dependabot
-    authz: both
+    authz: both                  # the only repo in the org WITH a CODEOWNERS
     notes: >
       This repo (the fleet's own harness/config). The App may OPEN PRs here
       (e.g. 55-retro convention diffs) but can NEVER merge them — CODEOWNERS
@@ -119,13 +201,15 @@ reports_repo: EpiAware/EpiAwareAgentReports
 # may file AT MOST 2 pattern-issues/week, only against repos in THIS list, only
 # with >=2-repo evidence, always as issues or human-merged PRs — never a direct
 # push. Keep the list short; it is the blast radius of the standards loop.
+#
+# `epiaware-templates` and `epiaware-tooling` were listed here and DO NOT EXIST.
+# The org's real equivalents are EpiAwarePackageTools.jl (which owns the
+# `template-sync` workflow every package consumes) and EpiAware/.github.
 standards_targets:
   - name: EpiAware/.github          # org-wide community health / shared templates
     kind: org-standards
-  - name: EpiAware/epiaware-templates
-    kind: templates
-  - name: EpiAware/epiaware-tooling
-    kind: shared-tooling
+  - name: EpiAware/EpiAwarePackageTools.jl
+    kind: shared-tooling             # also the template source for every package
   - name: EpiAware/EpiAwareAgents    # our own conventions: .claude/rules, skills, prompts
     kind: self                       # fixes here land as human-merged PRs, not issues
 

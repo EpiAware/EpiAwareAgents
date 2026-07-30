@@ -25,11 +25,13 @@
 # ids here over CODEOWNERS-team expansion for command authority.
 
 # --- explicit authorized ids (numeric GitHub user ids) ----------------------
-# Placeholder ids below are NOT real. Fill each with the account's real numeric
-# id at install (e.g. `gh api users/<login> --jq .id`), then commit. Never store
-# a token here — ids are public, tokens are not.
+# Numeric ids are PUBLIC information (`gh api users/<login> --jq .id`), so they
+# belong in the repo; tokens never do. This list previously held a `0000000`
+# placeholder, which — combined with no repo in the org having a CODEOWNERS file —
+# meant the effective principal set was EMPTY and the mention pipeline would have
+# declined every command, including the operator's own.
 authorized:
-  - id: 0000000            # PLACEHOLDER — replace with @seabbs's real numeric id
+  - id: 20317649           # verified: gh api users/seabbs --jq .id (2026-07-30)
     handle: seabbs         # documentation only; NOT used for matching
     role: operator
     note: >
@@ -58,9 +60,25 @@ team_expansion:
 # Records, per repo, whether command authority comes from CODEOWNERS (fetched
 # from the DEFAULT BRANCH via API only), this allowlist, or both. A repo absent
 # here with no CODEOWNERS is UNCOVERED and the fleet declines all commands on it.
+# Verified 2026-07-30: EpiAwareAgents is the ONLY repo in the org carrying a
+# CODEOWNERS file, so every other entry is `allowlist` and depends entirely on
+# the ids above. Keep this table in step with policy/repos.yaml's `authz` keys —
+# tests/cases/test_repos_policy.py asserts they agree, because a repo that is
+# `codeowners` here and has no CODEOWNERS file is a repo where no command can
+# ever be authorized.
 per_repo:
-  EpiAware/EpiAware.jl:        both
-  EpiAware/EpiNow2:            codeowners
-  EpiAware/epinowcast:         codeowners
-  EpiAware/primarycensored:    allowlist    # no CODEOWNERS yet -> allowlist only
-  EpiAware/EpiAwareAgents:     both
+  EpiAware/CensoredDistributions.jl:        allowlist
+  EpiAware/ComposedDistributions.jl:        allowlist
+  EpiAware/ConvolvedDistributions.jl:       allowlist
+  EpiAware/LoweredDistributions.jl:         allowlist
+  EpiAware/ModifiedDistributions.jl:        allowlist
+  EpiAware/ReparameterisedDistributions.jl: allowlist
+  EpiAware/DistributionsInference.jl:       allowlist
+  EpiAware/ComposableTuringIDModels.jl:     allowlist
+  EpiAware/EpiAwareADTools.jl:              allowlist
+  EpiAware/ScoringRules.jl:                 allowlist
+  EpiAware/EpiAwarePackageTools.jl:         allowlist
+  EpiAware/JuliaForIDM:                     allowlist
+  EpiAware/tutorials:                       allowlist
+  EpiAware/epiaware.github.io:              allowlist
+  EpiAware/EpiAwareAgents:                  both

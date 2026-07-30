@@ -18,7 +18,7 @@
 #   ea-spawn --job-id ID --job-kind KIND --repo OWNER/REPO \
 #            --tier low|mid|high --role reader|actor|reviewer \
 #            [--ref GITREF] [--task-file HOSTPATH] [--max-turns N] \
-#            [--unit-timeout SECONDS] [--effort E] \
+#            [--unit-timeout SECONDS] [--setup-timeout SECONDS] [--effort E] \
 #            [--auth-mode subscription|api] [--dry-run]
 #
 # The GH installation token is read from env EA_GH_TOKEN (preferred) or, if
@@ -51,12 +51,36 @@ EA_SECCOMP="${EA_SECCOMP:-}"               # v1: default profile (leave unset)
 EA_HARNESS="${EA_HARNESS:-claude-code}"
 EA_ENTRYPOINT="${EA_ENTRYPOINT:-/harness/bin/run-job}"   # DESIGN §4.3
 
+# --- shared Julia package cache (host-side, NOT a docker volume) -------------
+# A container with an empty depot pays a full cold precompile: measured at
+# ~3m13s for the SMALLEST package in the org, and far worse for the Turing-based
+# ones — every container, every night. So the host keeps ONE warm depot
+# (scripts/depot.sh) and every job mounts it READ-ONLY, with a small per-job
+# writable depot layered in front:
+#
+#   JULIA_DEPOT_PATH=/workspace/.julia:/opt/julia-depot-shared
+#
+# Julia writes only to the FIRST entry and reads from all of them, so the shared
+# cache cannot be mutated by a job even though the mount is also enforced `ro`.
+# Measured effect, same package: 3m13s -> 16s (140/141 deps reused).
+#
+# Deliberately a plain host directory, not a docker volume or an image layer:
+# it must outlive image rebuilds, be warmable by the host's own Julia, and be
+# inspectable without docker. It holds only public registry content — no
+# secrets, nothing job-specific — so read-only sharing across jobs leaks
+# nothing.
+#
+# Unset or missing => the mount is skipped and jobs run cold but correct. This
+# is a performance mechanism and must never be a hard dependency.
+EA_JULIA_DEPOT="${EA_JULIA_DEPOT-$EA_ROOT/cache/julia-depot}"
+EA_JULIA_DEPOT_MOUNT=/opt/julia-depot-shared
+
 HARNESS_MOUNT="$EA_CODE_ROOT/EpiAwareAgents"
 [ -d "$HARNESS_MOUNT" ] || die "harness code tree not found: $HARNESS_MOUNT"
 
 # --- parse args -------------------------------------------------------------
 JOB_ID="" KIND="" REPO="" TIER="" ROLE="" REF="" TASK_FILE=""
-MAX_TURNS="" UNIT_TIMEOUT="" EFFORT="" AUTH_MODE="subscription"
+MAX_TURNS="" UNIT_TIMEOUT="" SETUP_TIMEOUT="" EFFORT="" AUTH_MODE="subscription"
 TOKEN_FILE="" DRY=0
 
 while [ $# -gt 0 ]; do
@@ -70,6 +94,7 @@ while [ $# -gt 0 ]; do
     --task-file)    TASK_FILE="${2:-}";    shift 2 ;;
     --max-turns)    MAX_TURNS="${2:-}";    shift 2 ;;
     --unit-timeout) UNIT_TIMEOUT="${2:-}"; shift 2 ;;
+    --setup-timeout) SETUP_TIMEOUT="${2:-}"; shift 2 ;;
     --effort)       EFFORT="${2:-}";       shift 2 ;;
     --auth-mode)    AUTH_MODE="${2:-}";    shift 2 ;;
     --token-file)   TOKEN_FILE="${2:-}";   shift 2 ;;
@@ -94,6 +119,64 @@ if [ -n "$REF" ]; then
 fi
 if [ -n "$MAX_TURNS" ];   then case "$MAX_TURNS"   in *[!0-9]*) die "invalid --max-turns" ;; esac; fi
 if [ -n "$UNIT_TIMEOUT" ];then case "$UNIT_TIMEOUT" in *[!0-9]*) die "invalid --unit-timeout" ;; esac; fi
+if [ -n "$SETUP_TIMEOUT" ];then case "$SETUP_TIMEOUT" in *[!0-9]*) die "invalid --setup-timeout" ;; esac; fi
+
+# --- setup budget: derived from the role, never left to the caller ------------
+# `actor` and `reviewer` build the package (harness/bin/run-job runs instantiate
+# + precompile for exactly those roles), `reader` never does. Defaulting HERE,
+# in the one place that also sizes the watchdog, makes it impossible for a
+# caller to request a building role whose setup time the watchdog does not cover
+# — a caller that simply forgets the flag is otherwise indistinguishable from
+# one that wants no setup at all. EA_SETUP_TIMEOUT_S is always written to the
+# env-file, so run-job never falls back to a default of its own.
+# policy/caps.yaml per_job budgets are LOAD-BEARING here, not documentation.
+# caps.yaml states that caps are "enforced by CODE, never by a model"; before
+# this they were read by nothing, so each job script's hardcoded 1800s was the
+# real policy. This is the one place that both derives the setup budget and
+# sizes the watchdog, so it is where the ceiling belongs.
+caps_minutes() {  # $1 = key under per_job; prints seconds, or nothing
+  local caps="$HARNESS_MOUNT/policy/caps.yaml"
+  [ -r "$caps" ] || return 1
+  python3 -c '
+import re, sys
+text, key = open(sys.argv[1]).read(), sys.argv[2]
+m = re.search(r"^per_job:\s*\{([^}]*)\}", text, re.M)
+if not m:
+    raise SystemExit(1)
+e = re.search(r"\b" + re.escape(key) + r"\s*:\s*(\d+)", m.group(1))
+if not e:
+    raise SystemExit(1)
+print(int(e.group(1)) * 60)
+' "$caps" "$1" 2>/dev/null || return 1
+}
+
+SETUP_CAP_S="$(caps_minutes setup_minutes || true)"
+MODEL_CAP_S="$(caps_minutes model_minutes || true)"
+# Fallbacks must match the file's values, not undercut them: a 3600s fallback
+# clamped the difficulty ramp's own 7200s ceiling whenever caps.yaml was missing
+# or unparseable — i.e. it reintroduced, on the failure path, exactly the problem
+# raising model_minutes to 120 was meant to fix.
+case "${SETUP_CAP_S:-}" in ''|*[!0-9]*) SETUP_CAP_S=1800 ;; esac
+case "${MODEL_CAP_S:-}" in ''|*[!0-9]*) MODEL_CAP_S=7200 ;; esac
+
+if [ -z "$SETUP_TIMEOUT" ]; then
+  case "$ROLE" in
+    actor|reviewer) SETUP_TIMEOUT="$SETUP_CAP_S" ;;
+    *)              SETUP_TIMEOUT=0 ;;
+  esac
+fi
+# A job script asking for more than policy allows is a policy violation, not a
+# request.
+if [ "$SETUP_TIMEOUT" -gt "$SETUP_CAP_S" ]; then
+  printf 'ea-spawn: setup budget %ss exceeds policy ceiling %ss - clamping\n' \
+    "$SETUP_TIMEOUT" "$SETUP_CAP_S" >&2
+  SETUP_TIMEOUT="$SETUP_CAP_S"
+fi
+if [ -n "$UNIT_TIMEOUT" ] && [ "$UNIT_TIMEOUT" -gt "$MODEL_CAP_S" ]; then
+  printf 'ea-spawn: model budget %ss exceeds policy ceiling %ss - clamping\n' \
+    "$UNIT_TIMEOUT" "$MODEL_CAP_S" >&2
+  UNIT_TIMEOUT="$MODEL_CAP_S"
+fi
 if [ -n "$EFFORT" ]; then case "$EFFORT" in low|medium|high|xhigh) : ;; *) die "invalid --effort" ;; esac; fi
 
 REPO_NAME="${REPO#EpiAware/}"
@@ -115,8 +198,54 @@ fi
 GH_TOKEN="${GH_TOKEN%%$'\n'*}"   # single line only
 [ -n "$GH_TOKEN" ] || die "no GH token (set EA_GH_TOKEN or --token-file)"
 
+# --- decide whether the shared Julia depot is usable ------------------------
+# Three things must hold, and all three have bitten in practice:
+#   * the directory exists and looks like a depot (a bare mkdir is not one);
+#   * it is READABLE BY UID 1500 — the container uid. A depot warmed as the
+#     operator's own uid with default 0700 dirs fails inside the container with
+#     "IOError: stat(...): permission denied (EACCES)", which surfaces as an
+#     unhelpful Pkg error rather than a permissions one;
+#   * a version-keyed `compiled/vX.Y` dir exists, i.e. it was actually
+#     PRECOMPILED rather than merely populated with package sources — the
+#     downloads are the cheap half, the precompilation is what costs the minutes.
+# Any miss is a WARNING, never fatal: jobs then run cold but correct.
+DEPOT_SHARED=0
+DEPOT_SKIP_REASON=""
+if [ -z "$EA_JULIA_DEPOT" ]; then
+  DEPOT_SKIP_REASON="EA_JULIA_DEPOT is empty (sharing disabled)"
+elif [ ! -d "$EA_JULIA_DEPOT" ]; then
+  DEPOT_SKIP_REASON="not present: $EA_JULIA_DEPOT (run scripts/depot.sh)"
+elif [ ! -d "$EA_JULIA_DEPOT/registries" ]; then
+  DEPOT_SKIP_REASON="no registries/ — not a warmed depot yet"
+elif [ -z "$(find "$EA_JULIA_DEPOT/compiled" -maxdepth 1 -name 'v*' \
+              -type d -print -quit 2>/dev/null)" ]; then
+  DEPOT_SKIP_REASON="no compiled/vX.Y — nothing precompiled"
+else
+  # Check traverse on EVERY directory a job reads, not just one: a depot that
+  # lost o+x on packages/ or compiled/ alone still looks fine from the root and
+  # then silently yields nothing.
+  DEPOT_SHARED=1
+  for d in "" /registries /packages /artifacts /compiled; do
+    [ -d "$EA_JULIA_DEPOT$d" ] || continue
+    if ! find "$EA_JULIA_DEPOT$d" -maxdepth 0 -perm -o=rx >/dev/null 2>&1; then
+      DEPOT_SHARED=0
+      DEPOT_SKIP_REASON="uid 1500 cannot traverse ${d:-<root>} (chmod -R a+rX)"
+      break
+    fi
+  done
+fi
+if [ "$DEPOT_SHARED" -eq 0 ] && [ -n "$DEPOT_SKIP_REASON" ]; then
+  printf 'ea-spawn: shared Julia depot unused (%s); this job precompiles cold\n' \
+    "$DEPOT_SKIP_REASON" >&2
+fi
+
 # --- dry-run: validate + print the plan, mutate nothing ---------------------
 if [ "$DRY" -eq 1 ]; then
+  if [ "$DEPOT_SHARED" -eq 1 ]; then
+    depot_line="$EA_JULIA_DEPOT -> $EA_JULIA_DEPOT_MOUNT (ro, shared)"
+  else
+    depot_line="<none: $DEPOT_SKIP_REASON> — cold precompile"
+  fi
   cat <<EOF
 [dry-run] container : $CNAME  image=$EA_IMAGE  net=$EA_NETWORK
 [dry-run] repo/ref  : $REPO @ ${REF:-<default>}  mirror=$MIRROR
@@ -124,6 +253,9 @@ if [ "$DRY" -eq 1 ]; then
 [dry-run] workspace : $WORKDIR -> /workspace (rw)
 [dry-run] harness   : $HARNESS_MOUNT -> /harness (ro)
 [dry-run] creds     : $CREDDIR -> /run/creds (rw, per-job copy; store never mounted)
+[dry-run] depot     : $depot_line
+[dry-run] budgets   : setup=${SETUP_TIMEOUT}s model=${UNIT_TIMEOUT:-<none>}s
+[dry-run]             (the watchdog covers both phases)
 [dry-run] env-file  : $ENVFILE (mode 600, GH_TOKEN=<redacted>, deleted after create)
 [dry-run] command   : $EA_ENTRYPOINT $KIND
 EOF
@@ -190,10 +322,26 @@ umask 077
   printf 'EA_CREDS_DIR=%s\n' "/run/creds"
   printf 'GH_CONFIG_DIR=%s\n' "/workspace/.gh"
   printf 'GIT_CONFIG_GLOBAL=%s\n' "/workspace/.gitconfig"
+  # $HOME (/home/agent) is on the READ-ONLY rootfs, so every tool that writes
+  # config or cache must be pointed into the writable workspace. The image sets
+  # these too; they are repeated here so the container contract is complete and
+  # visible in --dry-run, not implicit in an image layer.
+  printf 'CLAUDE_CONFIG_DIR=%s\n' "/workspace/.claude-cli"
+  printf 'XDG_CACHE_HOME=%s\n' "/workspace/.cache"
+  printf 'XDG_CONFIG_HOME=%s\n' "/workspace/.config"
+  # Julia depot: per-job writable entry FIRST, shared read-only cache second.
+  # Julia writes only to the first entry, so the shared cache is safe even
+  # before the `ro` mount flag is considered.
+  if [ "$DEPOT_SHARED" -eq 1 ]; then
+    printf 'JULIA_DEPOT_PATH=%s\n' "/workspace/.julia:$EA_JULIA_DEPOT_MOUNT"
+  else
+    printf 'JULIA_DEPOT_PATH=%s\n' "/workspace/.julia"
+  fi
   [ -n "$REF" ]        && printf 'EA_REF=%s\n' "$REF"
   [ -n "$MAX_TURNS" ]  && printf 'EA_MAX_TURNS=%s\n' "$MAX_TURNS"
   [ -n "$EFFORT" ]     && printf 'EA_EFFORT=%s\n' "$EFFORT"
   [ -n "$UNIT_TIMEOUT" ] && printf 'EA_TIMEOUT_S=%s\n' "$UNIT_TIMEOUT"
+  printf 'EA_SETUP_TIMEOUT_S=%s\n' "$SETUP_TIMEOUT"
   [ -n "$TASK_FILE" ]  && printf 'EA_TASK_FILE=%s\n' "/workspace/.ea-task.json"
   # metered fallback: pass the API key only in api mode, only via env-file
   [ "$AUTH_MODE" = "api" ] && [ -n "${EA_ANTHROPIC_API_KEY:-}" ] && \
@@ -219,6 +367,10 @@ run_args=(
   -v "$CREDDIR:/run/creds:rw"
   --env-file "$ENVFILE"
 )
+# Shared Julia depot, read-only. Skipped silently when absent so a host that has
+# not warmed one yet still runs correct (just cold) jobs.
+[ "$DEPOT_SHARED" -eq 1 ] && \
+  run_args+=( -v "$EA_JULIA_DEPOT:$EA_JULIA_DEPOT_MOUNT:ro" )
 [ -n "$EA_SECCOMP" ] && run_args+=( --security-opt "seccomp=$EA_SECCOMP" )
 run_args+=( "$EA_IMAGE" "$EA_ENTRYPOINT" "$KIND" )
 
@@ -229,9 +381,15 @@ if command -v shred >/dev/null 2>&1; then shred -u -- "$ENVFILE"; else rm -f -- 
 docker start "$cid" >/dev/null || die "docker start failed"
 
 # --- backstop watchdog + wait for exit --------------------------------------
+# The outer watchdog must cover BOTH phases the container runs: environment
+# preparation (harness/bin/run-job, budget --setup-timeout) and then the model
+# call (budget --unit-timeout). Sizing it from --unit-timeout alone would kill a
+# healthy container mid-precompile and report it as a model timeout — the exact
+# misattribution that made cold Julia builds look like agent failures.
 watchdog=""
 if [ -n "$UNIT_TIMEOUT" ]; then
-  ( sleep "$((UNIT_TIMEOUT + 90))"; docker stop --time 60 "$cid" >/dev/null 2>&1 || true ) &
+  outer=$((UNIT_TIMEOUT + SETUP_TIMEOUT + 90))
+  ( sleep "$outer"; docker stop --time 60 "$cid" >/dev/null 2>&1 || true ) &
   watchdog=$!
 fi
 

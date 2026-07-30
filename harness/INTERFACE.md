@@ -60,8 +60,13 @@ per-job credential copy — the persistent store is never mounted, DESIGN §3.3.
 these appear): `EA_PERMISSION_MODE` (default `default` — relies on
 `.claude/settings.json` allow-rules + native sandbox for non-interactive
 auto-allow; unlisted tools auto-deny in `-p` mode, they never hang),
-`EA_OUTPUT_SCHEMA` (path passed to `--json-schema` if set),
+`EA_OUTPUT_SCHEMA` (path to the job's `schema.json`; the adapter reads it,
+strips the `$schema`/`$id` annotations the CLI cannot resolve, and passes the
+remainder INLINE to `--json-schema` — that flag takes a schema, not a path),
 `EA_FALLBACK_TIER` (tier resolved and passed to `--fallback-model`),
+`EA_SYSTEM_PROMPT_SUFFIX` (harness-authored addendum appended to the system
+prompt — set by `bin/run-job` to tell the model the environment failed to build;
+trusted job authorship, never GitHub-sourced text),
 `EA_MOCK_FIXTURES` / `EA_MOCK_FIXTURE` (mock adapter only, §5).
 
 ---
@@ -78,11 +83,11 @@ Callers (`agentctl`, `jobs/*/run.sh`, and on the host `bin/finish-job` /
   "status": "ok",
   "summary": "Triaged 6 issues; applied difficulty labels. No writes needed.",
   "artifacts": [
-    { "kind": "comment", "url": "https://github.com/EpiAware/EpiNow2/issues/812#issuecomment-…", "note": "status comment" }
+    { "kind": "comment", "url": "https://github.com/EpiAware/CensoredDistributions.jl/issues/812#issuecomment-…", "note": "status comment" }
   ],
-  "changed_files": [ "R/estimate.R", "tests/testthat/test-estimate.R" ],
+  "changed_files": [ "src/censored.jl", "test/censored_tests.jl" ],
   "events": [
-    { "type": "issue_triaged", "repo": "EpiAware/EpiNow2", "number": 812 }
+    { "type": "issue_triaged", "repo": "EpiAware/CensoredDistributions.jl", "number": 812 }
   ],
   "usage": {
     "tier": "mid",
@@ -91,6 +96,9 @@ Callers (`agentctl`, `jobs/*/run.sh`, and on the host `bin/finish-job` /
     "input_tokens": 41233,
     "output_tokens": 2104,
     "cache_read_tokens": 38000,
+    "cache_creation_tokens": 40404,
+    "setup_status": "ok",
+    "setup_seconds": 16,
     "num_turns": 7,
     "duration_s": 96.4,
     "api_equiv_usd": 0.42,
@@ -132,8 +140,15 @@ Callers (`agentctl`, `jobs/*/run.sh`, and on the host `bin/finish-job` /
 - **`usage`** *(object)* — always populated by the adapter from the backend, so
   it cannot be faked by model text:
   - `tier`, `model`, `auth_mode` — echoed from the resolved run.
-  - `input_tokens`, `output_tokens`, `cache_read_tokens` — token counts.
-  - `num_turns`, `duration_s` — run size.
+  - `input_tokens`, `output_tokens`, `cache_read_tokens`,
+    `cache_creation_tokens` — token counts. Report cache creation as well as
+    cache reads: writing a large pinned system prompt to cache dominates the
+    token count of a short job, so omitting it under-reports badly.
+  - `num_turns`, `duration_s` — run size. `duration_s` is the MODEL's time only.
+  - `setup_status` (`ok`|`failed`|`timeout`|`skipped`) and `setup_seconds` —
+    environment preparation, which `bin/run-job` performs under its own budget
+    before the model starts. Reported separately so a slow package build is
+    legible as a slow build rather than as a slow model.
   - `api_equiv_usd` — API-equivalent cost the backend reports (real spend in
     `api` mode; the CLI's equivalent estimate in `subscription` mode). Feeds the
     usage ledger and circuit breaker (DESIGN §7.4).

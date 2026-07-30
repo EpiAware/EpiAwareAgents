@@ -21,8 +21,8 @@ context. Never select or name a model.
 **What you may do**
 - Read the workspace and the proposed diff (`Read`, `Grep`, `Glob`, read-only
   `git diff`/`git log`).
-- **Run the repo's own tests and checks** locally (`julia`, `Rscript`,
-  `R CMD check`, `pytest`, `make test`, …). This is the reviewer's extra
+- **Run the repo's own tests and checks** locally (`julia --project -e 'using
+  Pkg; Pkg.test()'`, `pytest`, `make test`, …). This is the reviewer's extra
   capability over a reader.
 - Emit a structured verdict (pass / needs-fix with reasons) for the implement
   loop to consume.

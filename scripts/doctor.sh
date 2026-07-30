@@ -4,6 +4,9 @@
 # any time. It reports; it does not fix. Checks:
 #   disk           free space vs EA_MIN_FREE_GB
 #   docker         daemon reachable + the pinned runner image present
+#   depot          shared Julia depot present, readable by uid 1500, and
+#                  warmed for the Julia the image pins (else every job runs
+#                  cold: 3m13s vs 16s per container for the smallest package)
 #   token          broker token-mint SMOKE TEST (ea-token --dry-run, no network)
 #   journals       stale events / failed systemd units / suspend hygiene
 #   orphans        local agent branches with no obvious owner (full check: sync)
@@ -14,14 +17,14 @@
 #                  EA_NETWORK names the egress network (HOST-ONLY — needs a
 #                  live docker + the real network; see check_egress below)
 #
-# A blocked-severity finding (low disk, Funnel ON) makes doctor exit nonzero and,
-# with --notify, sends an OUT-OF-BAND alert via EA_NOTIFY_CMD (a dashboard cannot
-# report its own machine being down — DESIGN §6.4).
+# A blocked-severity finding (low disk, Funnel ON) makes doctor exit nonzero
+# and, with --notify, sends an OUT-OF-BAND alert via EA_NOTIFY_CMD (a dashboard
+# cannot report its own machine being down — DESIGN §6.4).
 #
 # Usage:
 #   scripts/doctor.sh [--notify] [--check <name>] [--quiet]
 #     --notify           push the summary off-host via $EA_NOTIFY_CMD
-#     --check <name>     run only one check (disk|docker|token|journals|
+#     --check <name>     run only one check (disk|docker|depot|token|journals|
 #                        orphans|tailscale|sandbox|egress); repeatable
 #     --quiet            print only problems + the final summary
 set -euo pipefail
@@ -50,7 +53,8 @@ EA_SUDO="${EA_SUDO-sudo -n}"
 EA_ORG="${EA_ORG:-EpiAware}"
 EA_HANDLE="${EA_HANDLE:-epiaware-agent}"
 EA_NOTIFY_CMD="${EA_NOTIFY_CMD:-}"
-# v3 egress proxy (DESIGN §4.4, §9 v3; deploy/host.env.example, deploy/README.md).
+# v3 egress proxy (DESIGN §4.4, §9 v3; deploy/host.env.example,
+# deploy/README.md).
 EA_NETWORK="${EA_NETWORK:-bridge}"
 EA_SECCOMP="${EA_SECCOMP:-$EA_CODE_ROOT/EpiAwareAgents/containers/seccomp.json}"
 EA_EGRESS_CA_DIR="${EA_EGRESS_CA_DIR:-$EA_ROOT/secrets/egress-ca}"
@@ -69,7 +73,7 @@ while [ $# -gt 0 ]; do
     *) warn "unknown arg: $1"; exit 2 ;;
   esac
 done
-[ -n "$CHECKS" ] || CHECKS="disk docker token journals orphans tailscale sandbox egress"
+[ -n "$CHECKS" ] || CHECKS="disk docker depot token journals orphans tailscale sandbox egress"
 
 # --- findings accumulation --------------------------------------------------
 # Each finding: "<severity>\t<check>\t<message>". Severity: blocked > warn > ok.
@@ -125,6 +129,56 @@ check_docker() {
   fi
 }
 
+# --- 2b. shared Julia depot -------------------------------------------------
+# A missing or mis-warmed depot does not break jobs, it just makes every one of
+# them pay a full cold precompile — measured at 3m13s for the org's SMALLEST
+# package versus 16s warm, per container, every night. That is invisible from
+# the outside, which is exactly why it needs a check.
+#
+# The two failure modes that produce a silently useless depot, both hit here
+# during development:
+#   * NOT READABLE by uid 1500 (the job uid) -> jobs fall back to cold;
+#   * warmed for a DIFFERENT Julia than the image pins, or warmed at a different
+#     path, so the version-keyed precompile caches never match.
+check_depot() {
+  local depot="${EA_JULIA_DEPOT-$EA_ROOT/cache/julia-depot}"
+  if [ -z "$depot" ]; then
+    record warn depot "depot sharing switched off (EA_JULIA_DEPOT empty) — every job precompiles cold, deliberately"
+    return
+  fi
+  if [ ! -d "$depot" ]; then
+    record warn depot "no shared depot at \$EA_JULIA_DEPOT — every job precompiles cold (run scripts/depot.sh)"
+    return
+  fi
+  if [ ! -d "$depot/registries" ]; then
+    record warn depot "depot exists but was never warmed (no registries/) — run scripts/depot.sh"
+    return
+  fi
+  if ! find "$depot" -maxdepth 0 -perm -o=rx >/dev/null 2>&1; then
+    record blocked depot "depot not readable by uid 1500 — jobs silently run cold (chmod -R a+rX)"
+    return
+  fi
+
+  local size; size="$(du -sh -- "$depot" 2>/dev/null | cut -f1)"
+  # Compare the image's pinned Julia against the depot's compiled/ dirs.
+  local image_julia="" want_dir=""
+  if [ -n "$EA_IMAGE" ] && command -v docker >/dev/null 2>&1 \
+     && docker image inspect "$EA_IMAGE" >/dev/null 2>&1; then
+    image_julia="$(docker run --rm "$EA_IMAGE" cat /etc/julia-version 2>/dev/null || true)"
+  fi
+  if [ -n "$image_julia" ]; then
+    want_dir="v${image_julia%.*}"
+    if [ -d "$depot/compiled/$want_dir" ]; then
+      record ok depot "warmed for julia $image_julia ($want_dir), $size, readable by uid 1500"
+    else
+      local have; have="$(cd "$depot/compiled" 2>/dev/null && echo v* || echo none)"
+      record warn depot "depot has compiled/$have but the image pins julia $image_julia ($want_dir) — no precompile reuse; re-run scripts/depot.sh"
+    fi
+  else
+    record warn depot "depot present ($size) but EA_IMAGE unavailable, so its julia version could not be compared"
+  fi
+}
+
 # --- 3. token-mint smoke test (no network; validates broker + policy) -------
 check_token() {
   if [ ! -x "$EA_TOKEN_BROKER" ]; then
@@ -137,7 +191,8 @@ check_token() {
   jid="doctor-$$-${RANDOM:-0}"
   set +e
   if [ -n "$EA_SUDO" ]; then
-    # shellcheck disable=SC2086  # EA_SUDO is trusted host config, split on purpose
+    # shellcheck disable=SC2086  # EA_SUDO is trusted host config, split on
+    # purpose
     out="$($EA_SUDO "$EA_TOKEN_BROKER" --repo "$EA_ORG/EpiAwareAgents" \
              --job-kind triage --job-id "$jid" --dry-run 2>&1)"
   else
@@ -218,9 +273,9 @@ check_tailscale() {
     record warn tailscale "tailscale not installed — reports site not served (github.com fallback only)"
     return
   fi
-  # Funnel must be OFF. `tailscale funnel status` prints an active config when on;
-  # empty / "No serve config" / error-when-off all mean OFF. We treat ANY sign of
-  # an active funnel as a security incident (severity=blocked).
+  # Funnel must be OFF. `tailscale funnel status` prints an active config when
+  # on; empty / "No serve config" / error-when-off all mean OFF. We treat ANY
+  # sign of an active funnel as a security incident (severity=blocked).
   local fstatus
   fstatus="$(tailscale funnel status 2>/dev/null || true)"
   if printf '%s' "$fstatus" | grep -qiE 'https://|funnel on|:443 .*(on|Funnel)'; then
@@ -350,6 +405,7 @@ check_egress() {
 # --- run selected checks ----------------------------------------------------
 want disk      && check_disk      || true
 want docker    && check_docker    || true
+want depot     && check_depot     || true
 want token     && check_token     || true
 want journals  && check_journals  || true
 want orphans   && check_orphans   || true
@@ -358,7 +414,8 @@ want sandbox   && check_sandbox   || true
 want egress    && check_egress    || true
 
 # --- summarise --------------------------------------------------------------
-# awk (not grep -c) so an empty section yields a clean "0" with no stray newline.
+# awk (not grep -c) so an empty section yields a clean "0" with no stray
+# newline.
 count_sev() { awk -v s="$1" 'index($0, s"\t")==1 {n++} END {print n+0}' "$FINDINGS_FILE"; }
 n_blocked="$(count_sev blocked)"
 n_warn="$(count_sev warn)"
@@ -382,5 +439,6 @@ $(grep -vE '^ok' "$FINDINGS_FILE" | sed 's/\t/ /g')"
 fi
 
 # blocked findings fail the process so agentctl records job_failed and the
-# systemd unit shows failed (which the dead-man's switch / doctor timer surface).
+# systemd unit shows failed (which the dead-man's switch / doctor timer
+# surface).
 [ "$WORST" -ge 2 ] && exit 1 || exit 0

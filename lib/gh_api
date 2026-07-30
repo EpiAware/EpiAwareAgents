@@ -14,14 +14,14 @@
 #
 # Import:
 #     import gh_api
-#     status, headers, data = gh_api.request("GET", "/repos/EpiAware/EpiNow2/issues",
+#     status, headers, data = gh_api.request("GET", "/repos/EpiAware/CensoredDistributions.jl/issues",
 #                                             token=tok)
 #     status, headers, data = gh_api.request("POST", "/repos/.../labels",
 #                                             token=tok, body={"labels": ["ea:triaged"]})
 #
 # CLI (token from env EA_GH_TOKEN, never argv):
-#     gh_api GET  /repos/EpiAware/EpiNow2/issues/12
-#     gh_api POST /repos/EpiAware/EpiNow2/issues/12/comments --body-file body.json --mutation
+#     gh_api GET  /repos/EpiAware/CensoredDistributions.jl/issues/12
+#     gh_api POST /repos/EpiAware/CensoredDistributions.jl/issues/12/comments --body-file body.json --mutation
 #
 # The token is NEVER printed, logged, or placed on argv. Exit: 0 ok (2xx),
 # 1 HTTP error (>=400), 2 usage, 3 transport error after retries.

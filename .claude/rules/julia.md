@@ -11,9 +11,19 @@ paths:
 These rules are loaded only when the change touches Julia files. They are
 authoritative for style; CLAUDE.md's summary is orientation only.
 
-- **Never run `Pkg.update()`** outside the `45-deps` job. Respect the checked-in
-  `Manifest.toml` exactly — an implementation PR must not move dependency
-  versions. Dependency bumps are a separate, `ea:deps`-labelled job.
+- **Never run `Pkg.update()`** outside the `45-deps` job. An implementation PR
+  must not move dependency versions. Dependency bumps are a separate,
+  `ea:deps`-labelled job, and in this org `dependabot` owns them for every
+  package except `JuliaForIDM` (CompatHelper).
+- **These packages do NOT track `Manifest.toml`.** Only `Project.toml` is
+  committed, so `Pkg.instantiate()` resolves fresh every time. Never add a
+  `Manifest.toml` to a PR — it pins the whole closure for every other
+  contributor. (If you see one in a working tree it is a local artefact, and a
+  stale one resolved by a different Julia minor will break the build outright.)
+- **Build cost is shared, not free.** The container mounts a warm read-only
+  depot, so `Pkg.instantiate()` is usually fast. If it is slow, that is a
+  cold-depot signal worth reporting, not something to work around by skipping
+  tests.
 - **Formatting is config-owned.** Apply the repo's own formatter settings
   (`.JuliaFormatter.toml` if present). Do not reformat lines you did not change;
   no whole-file reflows.

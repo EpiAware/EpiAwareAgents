@@ -110,7 +110,7 @@ class TempDirCase(unittest.TestCase):
         return root
 
 
-def make_bare_mirror(parent_dir, repo="EpiAware/EpiNow2", files=None, symlinks=None):
+def make_bare_mirror(parent_dir, repo="EpiAware/CensoredDistributions.jl", files=None, symlinks=None):
     """Build a bare git mirror at <parent_dir>/<repo>.git with an initial
     commit on `main`, for bin-host/finish-job tests (DESIGN §4.5).
 

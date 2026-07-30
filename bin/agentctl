@@ -41,25 +41,80 @@ EA_STATE="${EA_STATE:-$EA_ROOT/state}"
 EA_LOCKS="${EA_LOCKS:-$EA_STATE/locks}"
 export EA_ROOT EA_STATE EA_LOCKS EA_BIN REPO_ROOT
 
-# --- default per-job wall-clock timeouts (seconds) --------------------------
+# --- per-job wall-clock timeouts (seconds) ----------------------------------
 # Superset of the per-unit budgets in DESIGN §7.2; the whole job may process
-# several units. Override with --timeout or EA_JOB_TIMEOUT_S.
-default_timeout_for() {
+# several units. Precedence: --timeout > $EA_JOB_TIMEOUT_S >
+# policy/caps.yaml `job_timeouts_minutes` > the built-in floor below.
+#
+# Policy-driven so the night can be retuned without editing code — the original
+# hard-coded table could not express "this repo's build is slow tonight" at all,
+# and Julia precompilation makes job duration genuinely variable. The built-in
+# values remain as a FAIL-SAFE: a missing, malformed or absurd policy value
+# falls back to them rather than leaving a job unbounded.
+builtin_timeout_for() {
   case "$1" in
+    depot)     echo 14400 ;;
     sync)      echo 1200 ;;
     triage)    echo 3600 ;;
-    mentions)  echo 3600 ;;
+    mentions)  echo 6300 ;;
     design)    echo 5400 ;;
-    unstick)   echo 3600 ;;
-    deps)      echo 3600 ;;
-    implement) echo 7200 ;;
+    unstick)   echo 5400 ;;
+    deps)      echo 7200 ;;
+    implement) echo 14400 ;;
     retro)     echo 2400 ;;
-    escalate)  echo 3600 ;;
+    escalate)  echo 9000 ;;
     report)    echo 1200 ;;
     budget)    echo 600  ;;
     doctor)    echo 900  ;;
     *)         echo 3600 ;;
   esac
+}
+
+# Hard sanity bounds. A policy typo must never park a job for a day or reduce it
+# to nothing; outside these we use the built-in value and say so.
+TIMEOUT_MIN_S=60
+# Sanity ceiling. Kept close to the largest value policy actually uses (`depot`,
+# 4h) rather than generously above everything: this is also what
+# deploy/epiaware-agent@.service's TimeoutStartSec must exceed, and a loose
+# value there means a wedged agentctl (hung `docker wait`, stuck flock) sits
+# until well into the next night with Restart=no.
+TIMEOUT_MAX_S=18000         # 5h; >= the largest policy value (implement, 4h)
+
+policy_timeout_for() {
+  local job="$1" caps="$REPO_ROOT/policy/caps.yaml"
+  [ -r "$caps" ] || return 1
+  python3 - "$caps" "$job" <<'PY' 2>/dev/null || return 1
+import re, sys
+caps, job = sys.argv[1], sys.argv[2]
+text = open(caps).read()
+m = re.search(r'^job_timeouts_minutes:\s*$(.*?)(?=^\S|\Z)', text, re.M | re.S)
+if not m:
+    raise SystemExit(1)
+for line in m.group(1).splitlines():
+    line = line.split('#', 1)[0]
+    e = re.match(r'\s+([a-z][a-z0-9-]*)\s*:\s*(\d+)\s*$', line)
+    if e and e.group(1) == job:
+        print(int(e.group(2)) * 60)
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+default_timeout_for() {
+  local job="$1" builtin policy
+  builtin="$(builtin_timeout_for "$job")"
+  policy="$(policy_timeout_for "$job" || true)"
+  if [ -n "$policy" ] \
+     && [ "$policy" -ge "$TIMEOUT_MIN_S" ] 2>/dev/null \
+     && [ "$policy" -le "$TIMEOUT_MAX_S" ] 2>/dev/null; then
+    printf '%s\n' "$policy"
+  else
+    if [ -n "$policy" ]; then
+      printf 'agentctl: policy timeout for %s (%ss) out of bounds; using %ss\n' \
+        "$job" "$policy" "$builtin" >&2
+    fi
+    printf '%s\n' "$builtin"
+  fi
 }
 
 # --- resolve a job name to an executable target -----------------------------

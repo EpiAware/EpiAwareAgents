@@ -51,5 +51,5 @@ style. This skill is the "how to actually do it" companion.
 Do less. Emit an `observation` event (DESIGN §5.9) if you notice a cross-package
 convention divergence — the weekly retro, not this job, acts on it.
 
-<!-- TODO(v2): expand with per-package specifics (EpiAware.jl module layout,
+<!-- TODO(v2): expand with per-package specifics (the composable-distributions module layout,
      preferred test tags) once the first designs surface concrete patterns. -->

@@ -3,12 +3,12 @@
   "status": "ok",
   "summary": "Handled an authorized @epiaware-agent mention; posted a status comment.",
   "artifacts": [
-    { "kind": "comment", "url": "https://github.com/EpiAware/EpiNow2/issues/812#issuecomment-0000000000", "note": "edited-in-place status comment" }
+    { "kind": "comment", "url": "https://github.com/EpiAware/CensoredDistributions.jl/issues/812#issuecomment-0000000000", "note": "edited-in-place status comment" }
   ],
   "changed_files": [],
   "events": [
-    { "type": "mention_handled", "repo": "EpiAware/EpiNow2", "number": 812 },
-    { "type": "comment_posted", "repo": "EpiAware/EpiNow2", "number": 812 }
+    { "type": "mention_handled", "repo": "EpiAware/CensoredDistributions.jl", "number": 812 },
+    { "type": "comment_posted", "repo": "EpiAware/CensoredDistributions.jl", "number": 812 }
   ],
   "usage": {
     "tier": "mid",

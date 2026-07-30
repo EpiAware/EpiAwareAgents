@@ -56,9 +56,14 @@ the host, not by you.
 3. Implement the design's plan, editing only `declared_files`. Follow the repo's
    conventions (`.claude/rules/`), keep public API and docstrings intact unless
    the design says otherwise, and add/adjust tests as the change requires.
-4. **Run the package's own test suite** locally (e.g. `Rscript -e 'devtools::test()'`,
-   `julia --project -e 'using Pkg; Pkg.test()'`, `pytest`, `make test`). Record
-   the exact command and the outcome.
+4. **Run the package's own test suite** locally — usually
+   `julia --project -e 'using Pkg; Pkg.test()'`, or `make test` / `pytest` if the
+   repo uses one. Record the exact command and the outcome. The environment has
+   already been instantiated and precompiled for you before this session started,
+   so the suite should begin promptly; if instead it starts rebuilding the world,
+   say so in your summary — it means the shared package cache did not apply.
+   If you are told the environment failed to build, do **not** fight it: make the
+   change if the design is clear, set `test_status:"not_run"`, and say why.
 5. Leave the edits in the working tree — do **not** `git commit` or `git push`.
    The host reads the authoritative changed-file list from git status.
 

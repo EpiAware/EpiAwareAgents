@@ -41,7 +41,7 @@ class TestDesignImplementHandoff(unittest.TestCase):
             "approach": "Adjust the default and add a regression test.",
             "test_plan": "Run testthat.\nAssert horizon == n.",
             "human_decisions": [],
-            "_record_path": "data/design-records/EpiAware/EpiNow2/812.json",
+            "_record_path": "data/design-records/EpiAware/CensoredDistributions.jl/812.json",
         }
         rec.update(over)
         return rec
@@ -54,7 +54,7 @@ class TestDesignImplementHandoff(unittest.TestCase):
     def test_declared_set_flows_design_to_implement(self):
         body = DESIGN.render_summary(self._record())
         raw = self._extract(body)
-        rec = IMPLEMENT.validate_design(raw, "EpiAware/EpiNow2", 812)
+        rec = IMPLEMENT.validate_design(raw, "EpiAware/CensoredDistributions.jl", 812)
         self.assertIsNotNone(rec, "implement.validate_design rejected design's block")
         self.assertEqual(rec["difficulty"], "easy")
         self.assertEqual(rec["base"], "main")
@@ -71,7 +71,7 @@ class TestDesignImplementHandoff(unittest.TestCase):
             problem="Fix the loop --> here <!-- and there",
             approach="Handle a }brace{ in prose too."))
         raw = self._extract(body)
-        rec = IMPLEMENT.validate_design(raw, "EpiAware/EpiNow2", 812)
+        rec = IMPLEMENT.validate_design(raw, "EpiAware/CensoredDistributions.jl", 812)
         self.assertIsNotNone(rec)
         self.assertEqual(
             rec["declared_files"],

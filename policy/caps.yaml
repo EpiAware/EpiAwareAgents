@@ -31,9 +31,80 @@ per_night: {prs_opened: 4, issues_commented: 20, labels_applied: 100, issue_stat
 # Per repo, per night. Stops the whole PR budget landing on one package.
 per_repo_per_night: {prs_opened: 2}
 
-# Per work unit (one container). wallclock_minutes is the mediator's own view;
-# the container also runs under an outer `timeout` and EA_TIMEOUT_S.
-per_job: {comments: 5, api_writes: 50, wallclock_minutes: 45}
+# Per work unit (one container). The two time budgets are SEPARATE on purpose.
+#
+# `setup_minutes` covers environment preparation — `Pkg.instantiate()` +
+# `Pkg.precompile()`, run by harness/bin/run-job BEFORE the model starts. This
+# cost is large and highly variable: ~3 minutes cold for the smallest package in
+# the org and far more for the Turing-based ones, versus ~1 minute against the
+# warm shared depot (scripts/depot.sh). A single combined budget meant a
+# cold start silently consumed most of the actor's working time and then reported
+# itself as the model running out of road.
+#
+# `model_minutes` is the model's own wall clock (EA_TIMEOUT_S), which now starts
+# after setup finishes. bin/ea-spawn sizes its outer watchdog as
+# setup + model + slack, so a healthy container is never killed mid-precompile.
+#
+# Both are ceilings, not reservations: a warm job that instantiates in 40 seconds
+# simply finishes early. Raise `setup_minutes` for a repo whose closure genuinely
+# needs it rather than raising `model_minutes` to compensate.
+#
+# ENFORCED IN CODE, like every other cap here: bin/ea-spawn reads these, derives
+# the setup budget for building roles (actor/reviewer) from `setup_minutes`, and
+# CLAMPS any larger `--unit-timeout`/`--setup-timeout` a job script asks for. If
+# this file is missing or unparseable it falls back to 30/60 minutes.
+#
+# `model_minutes` must not sit BELOW the difficulty ramp's own ceiling
+# (implement.py EFFORT_TIMEOUT_CEILING_S = 7200s), or widening
+# implement_difficulty in policy/repos.yaml would silently have no effect on
+# timeouts — the clamp here would undo it. 120 makes this a real backstop rather
+# than a competing limit.
+per_job: {comments: 5, api_writes: 50, setup_minutes: 30, model_minutes: 120}
+
+# Per-job wall-clock ceilings for the WHOLE job (many work units), consumed by
+# bin/agentctl. Previously these lived only as a hard-coded case statement, so
+# tuning the night meant editing code; they are policy now. agentctl keeps its
+# built-in defaults and uses them whenever a value here is missing or unparseable,
+# so a bad edit cannot leave a job with no ceiling at all.
+#
+# These must exceed the per-unit budgets a job actually spends, and the per-unit
+# figure now INCLUDES the setup budget (bin/ea-spawn gives every actor/reviewer
+# `setup_minutes` on top of its model budget, and its watchdog covers both). The
+# values below were recomputed for that: `mentions` at 60 min no longer fitted its
+# own worst case (600+1800 model + 2x1800 setup = 73 min) once setup was budgeted
+# separately, so a cold depot would have had agentctl SIGINT the job mid-actor and
+# report a job timeout — the same misattribution one layer out.
+#
+# tests/cases/test_container_contract.py asserts this invariant per job, because
+# nothing else notices when a per-unit budget grows past the job that contains it.
+#
+# systemd's TimeoutStartSec backstops all of this from outside.
+job_timeouts_minutes:
+  # `depot` warms the shared Julia cache (scripts/depot.sh). Generous because a
+  # from-cold warm of every fleet package is genuinely long; it runs weekly,
+  # outside the nightly windows, and spawns no model call.
+  depot: 240
+  sync: 20
+  # triage is reader-only: no setup budget, so 1 unit x 600s + slack.
+  triage: 60
+  # 600s + 1800s model, and BOTH stages are containers; the actor also gets
+  # setup_minutes. Worst case ~73 min.
+  mentions: 105
+  # design is reader-only (1200s), but may process several issues a night.
+  design: 90
+  # one actor: 1500s model + 1800s setup.
+  unstick: 90
+  # one actor: model + setup, plus resolve churn.
+  deps: 120
+  # actor + reviewer + a second actor pass, each with setup: ~350 min worst case,
+  # but the review-debt gate means it processes at most a couple of units a night.
+  implement: 240
+  retro: 40
+  # diagnosis (2700s) + re-dispatch actor (1500s), each with setup: ~133 min.
+  escalate: 150
+  report: 20
+  budget: 10
+  doctor: 15
 
 # Mention pipeline, per day. jobs_per_day bounds total substantive mentions;
 # per_requester_per_day is the anti-oracle / anti-flood cap (DESIGN §5.4, P24).

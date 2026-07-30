@@ -13,7 +13,7 @@
 #   echo '{...}' | log-event --stdin-json
 #
 # Values in key=value are JSON-parsed when possible (so runs=2 -> int 2,
-# repo=EpiAware/EpiNow2 -> string). Timestamp and, when present in the
+# repo=EpiAware/CensoredDistributions.jl -> string). Timestamp and, when present in the
 # environment, EA_JOB / EA_JOB_RUN_ID are stamped automatically.
 #
 # Exit: 0 written; 2 usage/validation error; 3 refused (secret in payload).
